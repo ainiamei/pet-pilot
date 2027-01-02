@@ -6,9 +6,23 @@ interface SubjectPage {
   chart?: unknown;
 }
 
-const covers = ['sheet', 'page', 'camera', 'archive', 'calendar', 'lock'] as const;
-const figures = ['thirds', 'spacing', 'selection'] as const;
+const covers = [
+  'sheet',
+  'page',
+  'camera',
+  'archive',
+  'calendar',
+  'lock',
+  'dialogue',
+  'coordination'
+] as const;
+const figures = ['thirds', 'spacing', 'selection', 'questions', 'objective', 'roles'] as const;
 export type Artwork = (typeof covers)[number] | (typeof figures)[number];
+
+export const dialogueTopic =
+  /访谈|采访|沟通技巧|沟通方法|倾听技巧|一对一沟通|反馈对话|\b(?:interviews?|active listening|communication skills)\b/iu;
+export const coordinationTopic =
+  /项目(?:启动|管理|规划|分工|协作|推进|计划)|团队协作|跨部门协作|里程碑规划|\b(?:project (?:kick[ -]?off|management|planning)|team collaboration)\b/iu;
 
 const topics: Record<(typeof covers)[number], RegExp> = {
   sheet: /工作表(?!现|态|扬)|单元格|电子表格|(?<![a-z\d])(?:excel|spreadsheets?|google sheets?)(?![a-z\d])/iu,
@@ -17,7 +31,9 @@ const topics: Record<(typeof covers)[number], RegExp> = {
   archive:
     /文件管理|资料归档|备份|文件夹|数据恢复|档案管理|\b(?:backup|backups|file management|archiving)\b/iu,
   calendar: /日程|日历|时间管理|行程规划|排期|\b(?:calendars?|scheduling|time management)\b/iu,
-  lock: /信息安全|数据安全|网络安全|保护隐私|隐私保护|账户安全|账号安全|密码管理|\b(?:cybersecurity|data security|privacy|passwords?)\b/iu
+  lock: /信息安全|数据安全|网络安全|保护隐私|隐私保护|账户安全|账号安全|密码管理|\b(?:cybersecurity|data security|privacy|passwords?)\b/iu,
+  dialogue: dialogueTopic,
+  coordination: coordinationTopic
 };
 
 function subject(value: string) {
@@ -61,6 +77,39 @@ export function sheetArea(text: string) {
   if (width * height === cells.length) return { column, row, width, height };
 }
 
+/** A conversational or planning headline needs supporting body text. A
+ * caution about a particular technique doesn't negate the whole topic. */
+function concept(heading: string, body: string) {
+  if (/不要|无需|不用|禁止|不是|避免|放弃|\b(?:avoid|without|no)\b/iu.test(heading)) return;
+  if (
+    /开放(?:式|性)问题|开放式提问|提问技巧|设计问题|问题设计|追问(?:技巧|细节|经历|具体)|\b(?:open[- ]ended questions|asking questions|follow[- ]up questions)\b/iu.test(
+      heading
+    ) &&
+    /受访|倾听|讲述|回答|访谈|对方|原话|经历|谈谈|描述一下|\b(?:respondents?|interviewees?|answers?|describe|tell me)\b/iu.test(
+      body
+    )
+  )
+    return 'questions';
+  if (
+    /(?:明确|对齐|确认|设定|制定|界定).{0,4}目标|目标(?:确认|对齐|设定|拆解)|验收标准|关键成果|\b(?:goals?|objectives?|success criteria)\b/iu.test(
+      heading
+    ) &&
+    /交付|成果|验收|达成|衡量|指标|期限|预期|里程碑|\b(?:deliverables?|results?|measure|metrics?|deadline|milestones?)\b/iu.test(
+      body
+    )
+  )
+    return 'objective';
+  if (
+    /分工|角色(?:与|和)?职责|职责划分|分配任务|任务分配|责任划分|\b(?:delegation|roles and responsibilities|task assignment)\b/iu.test(
+      heading
+    ) &&
+    /负责人|责任人|职责|成员|协作|负责.{1,8}(?:工作|沟通|交付)|\b(?:owners?|responsible|team members?)\b/iu.test(
+      body
+    )
+  )
+    return 'roles';
+}
+
 /** Only illustrate an explanation on this page. Don't infer a diagram from
  * a footnote, a product mention on a different slide, or a number alone. */
 function figure(page: SubjectPage, cover: Artwork | undefined) {
@@ -72,7 +121,10 @@ function figure(page: SubjectPage, cover: Artwork | undefined) {
     page.points.some((item) => item.length !== 1)
   )
     return;
-  const text = [page.title, ...page.points.flat()].join('\n');
+  const body = page.points.flat().join('\n');
+  const illustration = concept(page.title, body);
+  if (illustration) return illustration;
+  const text = page.title + '\n' + body;
   if (/不要|不建议|避免使用|无需|不用|禁止|不应|不是|不适用|\b(?:avoid|never|without)\b/iu.test(text)) return;
   if (
     /三分(?:法|构图)|rule of thirds/iu.test(text) &&
@@ -89,7 +141,17 @@ function figure(page: SubjectPage, cover: Artwork | undefined) {
 
 export function chooseArtwork(title: string, subtitle: string | undefined, pages: SubjectPage[]) {
   const cover = subject([title, subtitle].join(' '));
-  return [cover, ...pages.map((page) => figure(page, cover))];
+  const diagrams = pages.map((page) => figure(page, cover));
+  // Repeated examples may require different spreadsheet selections. Only
+  // suppress decorative motifs when the next page explains the same idea.
+  return [
+    cover,
+    ...diagrams.map((key, i) =>
+      (key === 'questions' || key === 'objective' || key === 'roles') && key === diagrams[i - 1]
+        ? undefined
+        : key
+    )
+  ];
 }
 
 const prefix = 'Intovo Art v1 ';
@@ -137,6 +199,79 @@ export function drawArtwork(art: Artwork, palette: Palette, paint: Paint, text =
     box(color, x + w - stroke, y, stroke, h);
   };
   switch (art) {
+    case 'dialogue': {
+      // Two voices. The height pattern is ornamental and has no scale.
+      const bubble = (color: string, x: number, y: number) => {
+        dot(color, x, y, 0.39);
+        box(color, x, y - 0.195, 0.36, 0.39);
+        dot(color, x + 0.36, y, 0.39);
+      };
+      bubble(dark ? bright : ink, 0.21, 0.317);
+      for (const i of [-1, 0, 1]) dot(i ? paper : secondary, 0.39 + i * 0.133, 0.317, 0.075);
+      dot(dark ? bright : ink, 0.103, 0.572, 0.09);
+      dot(dark ? bright : ink, 0.048, 0.666, 0.039);
+      bubble(dark ? secondary : highlight, 0.435, 0.629);
+      for (const [i, h] of [0.064, 0.135, 0.224, 0.095, 0.16, 0.112, 0.045].entries())
+        box(ink, 0.394 + i * 0.068, 0.629 - h / 2, 0.035, h);
+      dot(dark ? secondary : highlight, 0.883, 0.878, 0.09);
+      dot(dark ? secondary : highlight, 0.943, 0.955, 0.039);
+      return;
+    }
+    case 'coordination': {
+      // Project board with movable notes. No artificial progress or dates.
+      box(edge, 0.072, 0.172, 0.881, 0.704);
+      box(paper, 0.047, 0.148, 0.881, 0.704);
+      box(ink, 0.047, 0.148, 0.881, 0.116);
+      for (const i of [0, 1, 2]) {
+        const x = 0.085 + i * 0.278;
+        box(paper, x + 0.008, 0.195, 0.11, 0.021);
+        box(tint, x, 0.302, 0.247, 0.509);
+      }
+      for (const [x, y, color] of [
+        [0.101, 0.335, accent],
+        [0.101, 0.548, ink],
+        [0.379, 0.417, secondary],
+        [0.657, 0.335, highlight]
+      ] as const) {
+        const mark = color === accent || color === ink ? paper : ink;
+        box(color, x, y, 0.215, 0.176);
+        box(mark, x + 0.024, y + 0.029, 0.128, 0.018);
+        box(mark, x + 0.024, y + 0.067, 0.085, 0.012);
+        dot(mark, x + 0.166, y + 0.129, 0.051);
+      }
+      return;
+    }
+    case 'questions':
+      dot(tint, 0.5, 0.5, 0.92);
+      dot(ink, 0.5, 0.385, 0.437);
+      dot(tint, 0.5, 0.385, 0.217);
+      box(tint, 0.27, 0.385, 0.23, 0.229);
+      box(ink, 0.446, 0.493, 0.108, 0.153);
+      dot(accent, 0.5, 0.78, 0.135);
+      dot(highlight, 0.866, 0.775, 0.147);
+      dot(ink, 0.938, 0.902, 0.058);
+      return;
+    case 'objective':
+      for (const [i, color] of [tint, accent, paper, ink, secondary].entries())
+        dot(color, 0.5, 0.5, 0.874 - i * 0.182);
+      for (const p of [0.014, 0.779]) {
+        box(ink, 0.491, p, 0.018, 0.207);
+        box(ink, p, 0.491, 0.207, 0.018);
+      }
+      return;
+    case 'roles':
+      dot(tint, 0.5, 0.5, 0.92);
+      for (const [x, y, color] of [
+        [0.225, 0.392, accent],
+        [0.775, 0.392, accent],
+        [0.5, 0.314, ink]
+      ] as const) {
+        dot(color, x, y, 0.201);
+        dot(color, x, y + 0.4, 0.403);
+      }
+      box(paper, 0.02, 0.8, 0.96, 0.2);
+      box(secondary, 0.352, 0.8, 0.296, 0.032);
+      return;
     case 'sheet':
     case 'selection': {
       const example = art === 'selection';

@@ -1,4 +1,5 @@
 import type { PresentationDesign } from '../../shared/presentation';
+import { coordinationTopic, dialogueTopic } from './presentationArtwork';
 
 export interface Palette {
   design: PresentationDesign;
@@ -203,11 +204,14 @@ export function designForBrief(command: string, data = false): PresentationDesig
             brief
           )
         ? 'guide'
-        : /文学|策展|故事|设计作品|作品集|艺术|读书|面试|演讲稿|\b(?:portfolio|gallery|interview|literature)\b/iu.test(
+        : dialogueTopic.test(brief) ||
+            /文学|策展|故事|设计作品|作品集|艺术|读书|面试|演讲稿|\b(?:portfolio|gallery|interview|literature)\b/iu.test(
               brief
             )
           ? 'minimal'
-          : 'night';
+          : coordinationTopic.test(brief)
+            ? 'report'
+            : 'night';
   if (!avoided.has(inferred)) return inferred;
   return (['minimal', 'night', 'report', 'guide'] as const).find((key) => !avoided.has(key)) ?? 'night';
 }

@@ -367,8 +367,15 @@ export function addPageLayout(
   } else c.rect(dark ? highlight : accent, inset, 0.54, 0.62, 0.065);
   c.text(page.title, inset, 0.74, width, 1.14, 33, dark ? 'F7FBFC' : ink, true);
   if (figure) {
-    c.artwork(art, inset, 1.95, 4.52, page.diagramText ?? [page.title, ...points].join('\n'));
-    rows(c, points, 5.72, 2.02, 6.74, 4.44);
+    const right = art === 'questions' || art === 'roles';
+    c.artwork(
+      art,
+      right ? inset + width - 4.52 : inset,
+      1.95,
+      4.52,
+      page.diagramText ?? [page.title, ...points].join('\n')
+    );
+    rows(c, points, right ? inset : 5.72, 2.02, 6.74, 4.44);
     return true;
   }
   switch (layout) {

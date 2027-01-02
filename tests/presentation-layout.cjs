@@ -822,6 +822,88 @@ module.exports = ({
     assert.deepEqual(fs.readdirSync(workspace), []);
     assert.match(reply.content, /示例|行动项/);
   });
+  test('6. semantic artwork follows the topic and supporting points, including after recoloring', async ({
+    browser
+  }) => {
+    for (const [title, subject, items, figures] of [
+      [
+        '用户访谈',
+        'dialogue',
+        [
+          ['开放式提问', '避免使用只能回答是或否的问题。', '请受访者讲述最近一次购物的经历。'],
+          ['追问具体经历', '询问受访者上次遇到困难时的反应。', '让对方描述当时的实际操作。'],
+          ['整理发现', '从原始记录摘录关键语句。', '把尚未验证的假设单独列出。']
+        ],
+        ['questions', undefined]
+      ],
+      [
+        '项目启动会',
+        'coordination',
+        [
+          ['目标确认', '说明首期交付范围。', '约定双方认可的验收标准。'],
+          ['任务分工', '为每项任务指定负责人。', '和团队成员核对各自职责。'],
+          ['会后跟进', '整理会议纪要并标出未决事项。', '记录下次同步进展的时间。']
+        ],
+        ['objective', 'roles']
+      ]
+    ]) {
+      const body = draft(items).replace('照片备份与恢复', title);
+      const task = orchestrate(browser, [body], { workspace: folder() });
+      const run = async (prompt) => {
+        const result = (await task.run('auto', prompt)).messages.at(-1);
+        assert.equal(result.runStatus, 'completed', result.content);
+        const [file] = result.artifacts;
+        const bytes = fs.readFileSync(file);
+        const deck = await readPresentation(file, bytes);
+        const zip = await JSZip.loadAsync(bytes);
+        assert(!Object.keys(zip.files).some((key) => /^ppt\/media\/.+/.test(key)));
+        for (const [i, slide] of deck.slides.entries()) {
+          assert(slide.editing.native && !slide.textOnly);
+          const xml = await zip.file('ppt/slides/slide' + (i + 1) + '.xml').async('string');
+          const expected = i ? figures[i - 1] : subject;
+          if (expected) assert(xml.includes('Intovo Art v1 ' + expected + ' 1"'), title + ' page ' + (i + 1));
+          else assert(!/Intovo Art v1 (questions|roles|objective) /.test(xml));
+          if (i) {
+            assert.deepEqual(slide.paragraphs, [...items[i - 1], String(i + 1).padStart(2, '0')]);
+            assert.equal(slide.notes, notes[i - 1]);
+          }
+          if (i && expected) {
+            const point = slide.blocks.find((b) => b.text === items[i - 1][1]);
+            assert(point);
+            const graphic = slide.blocks.find((b) => b.geometry === 'ellipse' && b.width > 0.26);
+            assert(graphic);
+            if (expected === 'objective') assert(graphic.x + graphic.width < point.x);
+            else assert(point.x + point.width < graphic.x);
+          }
+        }
+        return deck.slides[0].background;
+      };
+      const initial = await run('制作 4 页' + title + ' PPT，带演讲者备注。');
+      const changed = await run('把整份改成深色风格，保留原稿。');
+      assert.notEqual(initial, changed);
+    }
+  });
+  test('6. semantic artwork avoids unsupported analogies and preserves process layouts', async ({
+    browser
+  }) => {
+    const items = [
+      ['任务分配', '将计算资源分配给每个进程。', '记录每台机器的处理时间。'],
+      ['目标确认流程', '先检查交付范围。', '再复核验收标准。'],
+      ['问题设计', '为每道计算题选择正确的单位。', '给参考解法附上计算步骤。'],
+      ['复核材料', '核对各项说明的出处。', '向课程设计人员反馈修改意见。']
+    ];
+    const task = orchestrate(browser, [draft(items).replace('照片备份与恢复', '课程材料整理')], {
+      workspace: folder()
+    });
+    const result = (await task.run('auto', '做一份 5 页课程材料整理 PPT，带演讲者备注。')).messages.at(-1);
+    assert.equal(result.runStatus, 'completed', result.content);
+    const zip = await JSZip.loadAsync(fs.readFileSync(result.artifacts[0]));
+    for (let i = 1; i <= 5; i++) {
+      const xml = await zip.file('ppt/slides/slide' + i + '.xml').async('string');
+      assert(!xml.includes('Intovo Art v1 '));
+      if (i === 3) assert(xml.includes('chevron'));
+    }
+  });
   test('6. subject drawings and teaching figures follow the content in the same theme and survive slide editing', async ({
     browser
   }) => {
@@ -1190,6 +1272,10 @@ module.exports = ({
   test('6. a deck follows the brief, never the style name inside a quote or a pasted data cell', () => {
     const req = { outputs: [], minimumOutputs: 0, effects: [], preserve: [] };
     const design = (brief) => presentationRequest(brief, req)?.design;
+    assert.equal(design('做一个客户访谈 PPT。'), 'minimal');
+    assert.equal(design('写一份项目启动会 PPT。'), 'report');
+    assert.equal(design('用暖色调制作一份项目启动会 PPT。'), 'guide');
+    assert.notEqual(design('做一份用户访谈 PPT，不要极简风格。'), 'minimal');
     assert.equal(design('帮我做个志愿服务培训 PPT。'), 'guide');
     assert.equal(design('制作 5 页季度经营分析 PPT。'), 'report');
     assert.equal(design('写一个求职面试分享 PPT。'), 'minimal');
