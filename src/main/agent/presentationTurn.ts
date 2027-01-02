@@ -1201,7 +1201,7 @@ export class PresentationTurn {
         if (attempted) {
           const cause = typeof attempted.result === 'string' ? attempted.result : '';
           const hint =
-            /已变更|制图范围|制图字段|公式|含错误值|工作表|隐藏行|隐藏工作表|取消合并|普通数值|连续表格|百分比/.test(
+            /已变更|制图范围|制图字段|公式|含错误值|工作表|隐藏行|隐藏工作表|取消合并|普通数值|连续表格|百分比|Word 第 \d+ 张表/.test(
               cause
             )
               ? cause.slice(0, 135)

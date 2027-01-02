@@ -17,11 +17,14 @@ function content(page: SlideContent, position: number): PresentationPage {
   // Match the folio by position, not by text. A body point can itself be a
   // two-digit number or start with “来源”.
   const blocks = page.blocks.filter((block) => block.text);
+  if (page.table) blocks.splice(blocks.length - page.table.flat().filter(Boolean).length);
   const number = blocks.pop();
   if (number?.text !== String(position).padStart(2, '0') || number.x < 0.85) throw Error(unsupported);
   const footer = blocks.at(-1);
   const source = footer && footer.y > 0.9 ? blocks.pop()?.text : undefined;
   const title = blocks.shift()?.text;
+  if (title && page.table && !blocks.length && !page.chart)
+    return { title, points: [], source, table: page.table };
   const points = blocks.map((block) => block.text.split('\n'));
   if (!title || !points.length || points.flat().length > 9 || (page.chart && points.length !== 4))
     throw Error(unsupported);

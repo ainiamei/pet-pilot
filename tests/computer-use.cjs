@@ -3616,6 +3616,7 @@ require('./presentation-layout.cjs')({test, scratch, orchestrate, exactPresentat
 require('./presentation-data.cjs')({test, scratch, orchestrate, ActionObservations: require(bundle).ActionObservations, verifyPresentationPages: require(bundle).verifyPresentationPages, readPresentation: require(bundle).readPresentation,
   buildWorkbook: require(bundle).buildWorkbook, chartFollowUp: require(bundle).chartFollowUp, presentationRequest: require(bundle).presentationRequest});
 require('./presentation-turn.cjs')({test, scratch, orchestrate, inspectOfficeFile, patchOfficeFile,
+  readPresentation: require(bundle).readPresentation,
   practiceReview: require(bundle).practiceReview,
   verifyPresentationPages: require(bundle).verifyPresentationPages, outlineDocuments: require(bundle).outlineDocuments,
   presentationRequest: require(bundle).presentationRequest});

@@ -7,12 +7,14 @@ import { addChartPage, writeChartFile } from './presentationChart';
 import { addCover, addFolio, addPageLayout, planLayouts } from './presentationLayout';
 import { chooseArtwork, type Artwork } from './presentationArtwork';
 import { presentationLines } from './presentationLines';
+import { addGrid, checkedGrid } from './presentationGrid';
 import PptxGenJS from 'pptxgenjs';
 import type { ReportChart } from './documentExporter';
 
 interface Section {
   title: string;
   points: string[];
+  table?: string[][];
   notes?: string;
   source?: string;
 }
@@ -41,14 +43,15 @@ function validateSections(input: unknown, markdown: string, title: string): Sect
   if (input === undefined || (Array.isArray(input) && !input.length && markdown.trim())) return parseSections(markdown, title);
   if (!Array.isArray(input) || input.length > PAGE_LIMIT) throw new Error('PPT 需要有效的页面数组。');
   return input.map((entry: unknown) => {
-    const { title, bullets, notes, source } = (entry || {}) as { title?: unknown; bullets?: unknown; notes?: unknown; source?: unknown };
+    const { title, bullets, notes, source, table } = (entry || {}) as { title?: unknown; bullets?: unknown; notes?: unknown; source?: unknown; table?: unknown };
     if (typeof title !== 'string' || !title.trim() || !Array.isArray(bullets) ||
       !bullets.length || bullets.some((item) => typeof item !== 'string' || !item.trim()) ||
       (notes !== undefined && typeof notes !== 'string') ||
       (source !== undefined && (typeof source !== 'string' || source.length > 100))) {
       throw new Error('每页 PPT 需要标题和至少一条正文。');
     }
-    return { title: title.trim(), points: bullets.map((bullet: string) => bullet.trim()), notes, source };
+    const points = bullets.map((bullet: string) => bullet.trim());
+    return { title: title.trim(), points, notes, source, table: checkedGrid(table, points) };
   });
 }
 
@@ -85,7 +88,9 @@ export function composePresentation(
     const slide = deck.addSlide();
     const art = artwork[index + 1] ?? artwork[0];
     const composed = addPageLayout(deck, slide, fontFace, page, layouts[index], palette, art);
-    if (page.chart) {
+    if (page.table) {
+      addGrid(slide, page.table, fontFace, palette);
+    } else if (page.chart) {
       addChartPage(deck, slide, page.chart, page.points.flat(), fontFace, palette);
     } else if (!composed) {
       const lines = page.points.flat().length;
@@ -145,6 +150,10 @@ export async function writePresentation(options: {
   if (options.series && sections.length !== options.series.length) throw new Error('图表与指定页数不符。');
   const pages = sections.flatMap<PresentationPage>((section, position) => {
     const chart = options.series?.[position];
+    if (section.table) {
+      if (chart) throw Error('数据表和图表不能占用同一页。');
+      return [{ ...section, points: [] }];
+    }
     if (chart) {
       if (section.points.length !== 4) throw new Error('图表缺少对应的数据说明。');
       return [{ title: section.title, points: section.points.map(point => [point]), source: section.source, notes: section.notes, chart }];
@@ -213,7 +222,7 @@ export async function writePresentation(options: {
       const page = pages[original - 2];
       return {
         text: [page.title, ...page.points.map(lines => lines.join('')), page.source ?? '', String(i + 1).padStart(2, '0')],
-        notes: page.notes, chart: page.chart
+        notes: page.notes, chart: page.chart, table: page.table
       };
     }), options.pageOrder);
     if (inspection.pages.length !== totalSlides ||

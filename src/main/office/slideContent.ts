@@ -1,5 +1,6 @@
 import type { Document, Element } from '@xmldom/xmldom';
 import type { SlideContent, SlideChart } from '../../shared/presentation';
+import { slideGrid } from './slideGrid';
 
 function first(parent: Document | Element | undefined, local: string) {
   return parent?.getElementsByTagNameNS('*', local).item(0) ?? undefined;
@@ -83,8 +84,9 @@ export function slideContent(
   chart?: SlideChart
 ): SlideContent {
   const fallback: SlideContent = { paragraphs, notes, background: '#ffffff', blocks: [], textOnly: true };
+  const grid = chart ? undefined : slideGrid(doc, width, height);
   if (
-    (!chart && first(doc, 'graphicFrame')) ||
+    (!chart && !grid && first(doc, 'graphicFrame')) ||
     ['pic', 'grpSp', 'cxnSp', 'oleObj'].some((tag) => first(doc, tag))
   )
     return fallback;
@@ -138,8 +140,10 @@ export function slideContent(
       vertical: anchor === 'ctr' ? 'center' : anchor === 'b' ? 'end' : 'start'
     });
   }
+  if (grid) blocks.push(...grid.blocks);
   return {
     chart,
+    ...(grid && { table: grid.values }),
     background: fill(first(doc, 'bg')) ?? '#ffffff',
     blocks,
     paragraphs,

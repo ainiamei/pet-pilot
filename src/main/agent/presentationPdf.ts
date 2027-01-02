@@ -11,12 +11,18 @@ import { assertTaskPath } from './taskPath';
 export function companionPrompt(prompt: string, implicitDeck = false) {
   if (prompt.length > 120000) return;
   const head = prompt.split(/\r?\n/u, 1)[0];
+  // A standalone privacy constraint applies to reading the source. Keep it
+  // verbatim in the returned prompt and leave output negations intact.
+  const directions = head.replace(
+    /(?:^|[，,。；;！!])\s*(?:请)?(?:不要|不用|禁止|无需|不需要)(?:联网|上传|调用模型|使用云端|外传)\s*(?=$|[，,。；;！!])/gu,
+    ' '
+  );
   if (
     head.length > 1800 ||
     (!implicitDeck && !/(?:pptx?|幻灯片|演示文稿|powerpoint)/iu.test(head)) ||
     (head.match(/pdf/giu)?.length ?? 0) !== 1 ||
     /(?:不要|别再|不用|无需|禁止|不需要|如果|或者|还是|能否|可否|是否|[?？\t|]|[“「《][^”」》]*pdf)/iu.test(
-      head
+      directions
     )
   )
     return;

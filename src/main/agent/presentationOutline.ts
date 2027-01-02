@@ -5,6 +5,8 @@ import type { DocumentSource, SourceRequest } from './presentationSources';
 import { isFailoverWorthyError } from './costAndFailover';
 import { containsMemorySecret } from '../memory/memoryEngine';
 import { presentationLineCount as lines } from '../export/presentationLines';
+import { markdownGrids, recordText, type GridRecord } from '../office/documentGrids';
+import { gridLayout } from '../export/presentationGrid';
 import { presentationFacts } from './presentationFacts';
 import { missingFigure, quantitativeClaims } from './rewriteIntegrity';
 import { planExcerpts, preserveAll, reserveFields, type SourcePassage } from './presentationCoverage';
@@ -183,9 +185,55 @@ function readSections(documents: DocumentSource[], prompt: string, locks: string
     let fenced = false;
     const body = doc.body.replace(/\r\n?/g, '\n');
     const rows = doc.kind === 'pdf' ? pdfRows(body) : body.split('\n');
+    const grids = doc.grids ?? (doc.kind === 'text' ? markdownGrids(rows) : []);
+    let nextGrid = 0;
+    let expanded = 0;
     const start = id;
-    for (const [i, line] of rows.entries()) {
-      const raw = line.trim();
+    const append = (text: string, location: string, record?: GridRecord) => {
+      expanded += text.length;
+      if (expanded > 1_000_000) throw Error('表格展开后超过排版上限，请拆分后重试。');
+      const matches = [...required].filter((lock) => text.includes(lock));
+      const values = quantitativeClaims(text);
+      const pinned = values.filter((value) => figures.has(value));
+      for (const term of matches) required.delete(term);
+      for (const value of pinned) figures.delete(value);
+      const score =
+        terms.filter((word) => text.includes(word)).length +
+        (values.length ? 3 : 0) +
+        (!group.length ? 2 : 0);
+      if (!group.length) groups.push(group);
+      group.push({
+        id: ++id,
+        original: text,
+        text,
+        heading,
+        name: doc.name,
+        location,
+        required: all || !!(matches.length || pinned.length),
+        score,
+        record
+      });
+    };
+    for (let i = 0; i < rows.length; i++) {
+      const grid = grids[nextGrid];
+      if (grid?.start === i) {
+        nextGrid++;
+        group = [];
+        const [headers, ...records] = grid.rows;
+        for (const [r, cells] of records.entries()) {
+          if (!cells.some(Boolean)) continue;
+          const record = { headers, cells };
+          const location =
+            doc.kind === 'word'
+              ? '第 ' + nextGrid + ' 张表 · 第 ' + (r + 2) + ' 行'
+              : '第 ' + (i + 3 + r + (doc.lineOffset ?? 0)) + ' 行';
+          append(recordText(record), location, record);
+        }
+        group = [];
+        i = grid.end - 1;
+        continue;
+      }
+      const raw = rows[i].trim();
       if (/^(\x60{3}|~~~)/u.test(raw)) fenced = !fenced;
       if (all && fenced && raw && !/^(\x60{3}|~~~)/u.test(raw))
         throw Error('资料含代码块，无法保证全部正文的排版，请单独处理代码段。');
@@ -234,28 +282,7 @@ function readSections(documents: DocumentSource[], prompt: string, locks: string
           : page
             ? '第 ' + page + ' 页'
             : '第 ' + (i + 1 + (doc.lineOffset ?? 0)) + ' 行';
-      for (const text of sentences(clean)) {
-        const matches = [...required].filter((lock) => text.includes(lock));
-        const values = quantitativeClaims(text);
-        const pinned = values.filter((value) => figures.has(value));
-        for (const term of matches) required.delete(term);
-        for (const value of pinned) figures.delete(value);
-        const score =
-          terms.filter((word) => text.includes(word)).length +
-          (values.length ? 3 : 0) +
-          (!group.length ? 2 : 0);
-        if (!group.length) groups.push(group);
-        group.push({
-          id: ++id,
-          original: text,
-          text,
-          heading,
-          name: doc.name,
-          location,
-          required: all || !!(matches.length || pinned.length),
-          score
-        });
-      }
+      for (const text of sentences(clean)) append(text, location);
     }
     if (start === id) throw Error('「' + doc.name + '」缺少可排版的正文。');
   }
@@ -275,6 +302,7 @@ function prioritize(group: Passage[]) {
 function pageHeading(group: Passage[], ordinal: number, fromAnswer = false) {
   const labels = [...new Set(group.map((r) => r.heading).filter(Boolean))];
   const first = group[0];
+  if (!labels.length && first.record) return path.parse(first.name).name.slice(0, 32);
   if (fromAnswer && !labels.length) {
     for (const row of group) {
       const text = row.original.replace(/^\d+[.、)]\s*/u, '');
@@ -302,6 +330,75 @@ function preferredRows(content: string, candidates: Map<number, Passage>) {
       if (candidates.has(id)) selected.add(id);
   }
   return selected;
+}
+
+function gridFor(group: Passage[]) {
+  const headers = group[0]?.record?.headers;
+  if (!headers || group.length > 9) return;
+  const rows = [headers];
+  for (const row of group) {
+    if (row.record?.headers !== headers || row.text !== row.original) return;
+    rows.push(row.record.cells);
+  }
+  if (gridLayout(rows)) return rows;
+}
+
+/** When all rows fit, preserve them and repeat the header on every page.
+ * The prose budget would charge the same column labels for every record. */
+function planGrids(groups: Passage[][], count: number | undefined) {
+  if (!groups.some((g) => g[0]?.record)) return;
+  const pages: Passage[][] = [];
+  const limit = (count ?? 32) - 1;
+  for (const group of groups) {
+    if (!group[0]?.record) {
+      if (
+        pages.length >= limit ||
+        group.length > 5 ||
+        group.some((r) => lines(r.text) > 3) ||
+        group.reduce((sum, row) => sum + lines(row.text), 0) > 9
+      )
+        return;
+      pages.push(group);
+      continue;
+    }
+    for (let start = 0; start < group.length; ) {
+      if (pages.length >= limit) return;
+      let end = Math.min(group.length, start + 9);
+      while (end > start && !gridFor(group.slice(start, end))) end--;
+      if (end === start) return;
+      pages.push(group.slice(start, end));
+      start = end;
+    }
+  }
+  if (count && pages.length < count - 1) {
+    while (pages.length < count - 1) {
+      const longest = pages.reduce((a, b) => (a.length >= b.length ? a : b));
+      if (longest.length < 2) return;
+      const mid = Math.ceil(longest.length / 2);
+      pages.splice(pages.indexOf(longest), 1, longest.slice(0, mid), longest.slice(mid));
+    }
+  }
+  return pages;
+}
+
+function selectPassages(group: Passage[], list: Passage[], preferred: Set<number>, page: number) {
+  const chosen = new Set<Passage>();
+  const order = new Set([
+    ...list.filter((r) => r.required),
+    ...list.filter((row) => preferred.has(row.id)),
+    ...list
+  ]);
+  let budget = 9;
+  for (const row of order) {
+    const cost = lines(row.text);
+    if (cost > budget || (!row.required && (cost > 3 || chosen.size >= 5))) {
+      if (row.required) throw Error('第 ' + page + ' 页无法容纳必须保留的文字，请增加页数或缩短原文。');
+      continue;
+    }
+    chosen.add(row);
+    budget -= cost;
+  }
+  return group.filter((row) => chosen.has(row));
 }
 
 export async function outlineDocuments(
@@ -341,12 +438,13 @@ export async function outlineDocuments(
   for (const doc of documents) {
     const fromFile = all.filter((row) => row.name === doc.name);
     if (!fromFile.some((row) => row.required)) {
-      const eligible = fromFile.filter((row) => lines(row.text) <= 3);
+      const eligible = fromFile.filter((row) => lines(row.text) <= 3 || gridFor([row]));
       if (!eligible.length) throw Error('「' + doc.name + '」没有可排版的短段落。');
       eligible.reduce((best, row) => (row.score > best.score ? row : best)).required = true;
     }
   }
-  let pages = planExcerpts(groups, count, complete);
+  const tables = planGrids(groups, count);
+  let pages = tables ?? planExcerpts(groups, count, complete);
   // Expose the section attached to each decision on mixed slides. The notes
   // still quote the exact original. Count the extra label in the layout budget.
   if (fields.length && pages.some((page) => new Set(page.map((row) => row.heading)).size > 1)) {
@@ -373,7 +471,7 @@ export async function outlineDocuments(
   const privateSource =
     request.localOnly || containsMemorySecret(prompt) || documents.some((d) => containsMemorySecret(d.body));
   let offlineFallback = false;
-  if (!complete && condense && !privateSource && candidates.size) {
+  if (!tables && !complete && condense && !privateSource && candidates.size) {
     progress('正在从各章节提炼要点并核对原句…');
     try {
       response = await ask(
@@ -395,22 +493,8 @@ export async function outlineDocuments(
   const usedHeadings = new Map<string, number>();
   const kept = new Set<number>();
   const slides = pages.map((group, index) => {
-    const list = shortlists[index];
-    const chosen = new Set<Passage>();
-    const reserve = new Set(list.filter((r) => r.required));
-    const order = [...new Set([...reserve, ...list.filter((row) => preferred.has(row.id)), ...list])];
-    let budget = 9;
-    for (const row of order) {
-      const cost = lines(row.text);
-      if (cost > budget || (!row.required && (cost > 3 || chosen.size >= 5))) {
-        if (reserve.has(row))
-          throw Error('第 ' + (index + 2) + ' 页无法容纳必须保留的文字，请增加页数或缩短原文。');
-        continue;
-      }
-      chosen.add(row);
-      budget -= cost;
-    }
-    const selected = group.filter((row) => chosen.has(row));
+    const wholeGrid = gridFor(group);
+    const selected = wholeGrid ? group : selectPassages(group, shortlists[index], preferred, index + 2);
     if (!selected.length) throw Error('第 ' + (index + 2) + ' 页缺少可排版的正文，请缩短段落或减少页数。');
     for (const row of selected) kept.add(row.id);
     const heading = pageHeading(selected, index + 1, note?.fromAnswer);
@@ -418,9 +502,11 @@ export async function outlineDocuments(
     usedHeadings.set(heading, part);
     const names = [...new Set(selected.map((r) => r.name))];
     const source = '来源：' + names.join('、');
+    const table = wholeGrid ?? gridFor(selected);
     return {
       title: heading + (part > 1 ? '（' + part + '）' : ''),
       bullets: selected.map((row) => row.text),
+      table,
       source: width(source) > 86 ? '来源：' + names.length + ' 份资料，详见备注' : source,
       notes: selected
         .map((r, i) => '[' + (i + 1) + '] ' + r.name + ' · ' + r.location + '\n' + r.original)

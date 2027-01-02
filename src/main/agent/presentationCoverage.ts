@@ -1,11 +1,14 @@
 import { presentationLineCount } from '../export/presentationLines';
 import { measurements } from './rewriteIntegrity';
+import type { GridRecord } from '../office/documentGrids';
 
 export interface SourcePassage {
   name: string;
+  location?: string;
   heading: string;
   text: string;
   required: boolean;
+  record?: GridRecord;
 }
 
 // A request to keep every item applies to the body, not to an unrelated
@@ -60,11 +63,26 @@ function deadline(text: string) {
 const fields: ReadonlyArray<{
   terms: RegExp;
   matches: (text: string, heading: string) => boolean;
+  cell: (value: string) => boolean;
 }> = [
-  { terms: /负责人|责任人|经办人|牵头人/u, matches: owner },
-  { terms: /预算上限|经费上限|费用上限|预算限额/u, matches: ceiling },
-  { terms: /验收条件|验收标准|放行条件|验收前提/u, matches: acceptance },
-  { terms: /截止日期|截止时间|交付期限|最后期限/u, matches: deadline }
+  { terms: /负责人|责任人|经办人|牵头人/u, matches: owner, cell: (value) => /\p{L}{2}/u.test(value) },
+  {
+    terms: /预算上限|经费上限|费用上限|预算限额/u,
+    matches: ceiling,
+    cell: (value) =>
+      !/(?:下限|至少|不低于|不少于|≥)/u.test(value) &&
+      (/[\d０-９]/u.test(value) || ceiling(value, '预算上限'))
+  },
+  {
+    terms: /验收条件|验收标准|放行条件|验收前提/u,
+    matches: acceptance,
+    cell: (value) => /[\p{L}\d]{2}/u.test(value)
+  },
+  {
+    terms: /截止日期|截止时间|交付期限|最后期限/u,
+    matches: deadline,
+    cell: (value) => deadline('截止' + value) || /\d{1,2}[:：]\d{2}/u.test(value)
+  }
 ];
 
 /** Reserve the original decision text before allowing any ranking. A keyword
@@ -78,10 +96,12 @@ export function reserveFields(prompt: string, rows: SourcePassage[]) {
   ).flatMap((part) => part.split(/[、，,和及与]/u));
   const labels = new Set<string>();
   const missing = new Set<string>();
+  const gaps = new Map<string, string>();
   for (const item of requests) {
     const name = item
       .trim()
       .replace(/^(?:必须|务必|需要)?保留/u, '')
+      .replace(/^(?:各|每个|各个|所有|全部)(?:项目|部门|区域|团队|任务|批次)的?/u, '')
       .replace(/^(?:各项|所有|每项|各自|全部|原文中的?|附件中的?|原有的?|原来的?|相应的?)/u, '');
     const field = fields.find((f) => f.terms.test(name));
     if (!field) continue;
@@ -91,7 +111,29 @@ export function reserveFields(prompt: string, rows: SourcePassage[]) {
     if (!/^[\p{L}\p{N}· -]{0,20}$/u.test(subject)) continue;
     const label = subject + match[0];
     if (labels.has(label)) continue;
-    const found = rows.filter(({ text, heading }) => {
+    const found = rows.filter(({ text, heading, record, name: filename, location }) => {
+      if (record) {
+        if (subject && !heading.includes(subject) && !record.cells.some((cell) => cell.includes(subject)))
+          return false;
+        const columns = record.headers.flatMap((header, i) => (field.terms.test(header) ? [i] : []));
+        if (columns.length) {
+          for (const i of columns) {
+            const value = record.cells[i];
+            if (
+              !value ||
+              /^(?:(?:[-—/]+|无|N\/A|未知)$|未填|未提供|待定|待补充|待确认|待分配|尚未确定|暂无|另行通知|暂未申报)/iu.test(
+                value
+              ) ||
+              !field.cell(value)
+            ) {
+              missing.add(label);
+              if (location && !gaps.has(label)) gaps.set(label, filename + ' · ' + location);
+              return false;
+            }
+          }
+          return true;
+        }
+      }
       // Another clause can report a different team's figures. An amount's
       // thousands separators are part of the number, not a subject boundary.
       const parts = subject ? text.split(/[，；;。]|,(?!\d{3}(?:\D|$))/u) : [text];
@@ -106,7 +148,12 @@ export function reserveFields(prompt: string, rows: SourcePassage[]) {
     for (const row of found) row.required = true;
     labels.add(label);
   }
-  if (missing.size) throw Error('资料中找不到可核对的「' + [...missing].join('」「') + '」，请补充原文。');
+  if (missing.size) {
+    const details = [...missing].map(
+      (label) => '「' + label + '」' + (gaps.has(label) ? '（' + gaps.get(label) + '）' : '')
+    );
+    throw Error('资料中找不到可核对的' + details.join('、') + '，请补充原文。');
+  }
   return [...labels];
 }
 

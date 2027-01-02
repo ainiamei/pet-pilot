@@ -4,6 +4,8 @@ import { link, mkdir, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import * as path from 'node:path';
 import JSZip from 'jszip';
 import { addSlideNotes } from './slideNotes';
+import { wordGrids } from './documentGrids';
+import { slideGrid } from './slideGrid';
 import type { SlideDeck, SlideSeries } from '../../shared/presentation';
 import type { planRestyle } from '../export/presentationRestyle';
 import { labelBelow } from '../../shared/slideSeries';
@@ -567,7 +569,7 @@ export async function readPresentation(file: string, snapshot: Buffer, inspectCh
 
 /** Check the exporter’s own numbered PPTX parts before publishing the file. */
 export async function verifyPresentationPages(
-  file: string, pages: { text: string[]; notes?: string; chart?: SlideSeries }[], pageOrder?: readonly number[]
+  file: string, pages: { text: string[]; notes?: string; chart?: SlideSeries; table?: string[][] }[], pageOrder?: readonly number[]
 ) {
   const { format, zip, members, doc } = await openPackage(file);
   const size = nodes(doc, 'sldSz')[0];
@@ -618,7 +620,12 @@ export async function verifyPresentationPages(
         throw new Error(`PowerPoint 第 ${index + 1} 页文本框位置无效。`);
       return { x, y, right: x + w, bottom: y + h };
     });
-    if (page.chart) {
+    if (page.table) {
+      const table = slideGrid(slide, Number(size?.getAttribute('cx')), Number(size?.getAttribute('cy')));
+      if (!table || JSON.stringify(table.values) !== JSON.stringify(page.table))
+        throw Error('PowerPoint 第 ' + (index + 1) + ' 页的表头、列顺序或单元格与原文不符。');
+      boxes.push(table.box);
+    } else if (page.chart) {
       const frame = nodes(slide, 'graphicFrame')[0];
       const origin = nodes(frame, 'off')[0];
       const extent = nodes(frame, 'ext')[0];
@@ -647,13 +654,16 @@ export async function verifyPresentationPages(
 }
 
 /** Preserve Word paragraph positions and explicit outline styles in the attachment snapshot. */
-export async function readWordOutline(file: string, snapshot: Buffer, limit: number): Promise<string> {
+export async function readWordOutline(file: string, snapshot: Buffer, limit: number) {
   const { format, doc } = await openPackage(file, snapshot);
   if (format !== 'docx') throw new Error('需要 Word 文档。');
   let length = 0;
   const attr = (element?: Element) => element?.getAttributeNS(element.namespaceURI, 'val');
-  return paragraphs(doc, format).map((node) => {
+  const elements = paragraphs(doc, format);
+  const plain: string[] = [];
+  const body = elements.map((node) => {
     const text = paragraphText(node).map((part) => part.textContent ?? '').join('').replace(/[\r\n]+/g, ' ').trim();
+    plain.push(text);
     length += text.length + 1;
     if (length > limit) throw new Error('Word 正文过长，请拆分后重试。');
     const props = child(node, 'pPr');
@@ -663,6 +673,7 @@ export async function readWordOutline(file: string, snapshot: Buffer, limit: num
     const prefix = /^(?:title|标题)$/iu.test(style ?? '') ? '# ' : heading ? '## ' : '';
     return text ? prefix + text : '';
   }).join('\n');
+  return { body, grids: wordGrids(doc, elements, plain) };
 }
 
 /** Read body paragraphs or stored cell values without the preview's pagination limit. */

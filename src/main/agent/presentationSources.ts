@@ -16,6 +16,7 @@ import { tableSource, type TableSource, type ChartKind } from './presentationTab
 import { chartSelection } from './chartSelectionIntent';
 import type { ChartSelection } from '../office/chartSelection';
 import { readWordOutline } from '../office/officeFile';
+import type { DocumentGrid } from '../office/documentGrids';
 import { extractPdfTextUniversal } from '../office/pdfExtractor';
 import { captureFileVersion, matchesFileVersion } from '../store/fileVersionGuard';
 
@@ -25,6 +26,7 @@ const maxCharacters = 120000;
 export interface DocumentSource {
   name: string;
   body: string;
+  grids?: DocumentGrid[];
   kind: 'word' | 'pdf' | 'text';
   lineOffset?: number;
   fallbackTitle?: string;
@@ -106,8 +108,14 @@ export function documentInputs(
   note?: DocumentSource
 ) {
   const privatePreference =
-    /不(?:要|用|许|可|得)?(?:联网|上传|调用模型|用模型|使用云端|外传)|禁止(?:联网|上传)|(?:仅|只)?(?:在|用)?(?:本机|本地)(?:处理|生成|模型)?|断网|离线|\boffline\b|\blocal(?:ly)? only\b/giu;
-  const intent = text.replace(privatePreference, ' ');
+    /不(?:要|用|许|可|得|需要)?(?:联网|上传|调用模型|用模型|使用云端|外传)|(?:禁止|无需)(?:联网|上传|调用模型|使用云端|外传)|(?:仅|只)?(?:在|用)?(?:本机|本地)(?:处理|生成|模型)?|断网|离线|\boffline\b|\blocal(?:ly)? only\b/giu;
+  const localText = text.replace(privatePreference, ' ');
+  // Only remove standalone output exclusions. A source such as “不要用 PDF
+  // 附件” must never be mistaken for permission to read that file.
+  const intent = localText.replace(
+    /(^|[，,。；;！!])\s*(?:请)?(?:不要|不用|禁止|无需|不需要)(?:另行|另外)?(?:输出|导出|生成|另存)(?:为|成)?\s*PDF(?:文件|版)?\s*(?=$|[，,。；;！!])/giu,
+    '$1'
+  );
   if (
     (!attachments.length && !chat && !note) ||
     !attachments.every(
@@ -215,7 +223,7 @@ export function documentInputs(
   }
   if (/(?:\.(?:txt|md|markdown|docx|pdf|xlsx|csv|tsv)\b)|仅用|只用第|只根据第|只读第|只看第/iu.test(command))
     return;
-  const localOnly = intent !== text || /保密|敏感|隐私|内部资料|不可外传|不得外传/.test(text);
+  const localOnly = localText !== text || /保密|敏感|隐私|内部资料|不可外传|不得外传/.test(text);
   command = command
     .replace(
       /(?:按|根据|利用|结合|基于|以|从|把|将|用|读取|整理|总结)?\s*(?:这些|这份|这个|上传的|已上传的|以下|这几份|所附的?)?\s*(?:附件|附上的|文档|材料|资料|文件(?!夹)|Word|PDF|Markdown|文本文件|attached|attachments?|documents?)\s*(?:里的|中的|内容)?/giu,
@@ -359,18 +367,18 @@ export class PresentationSources {
       return '已读取「' + name + '」的 ' + input.tables.length + ' 张表。';
     }
     const kind = /\.pdf$/iu.test(name) ? 'pdf' : /\.docx$/iu.test(name) ? 'word' : 'text';
+    const word = kind === 'word' ? await readWordOutline(file, bytes, maxCharacters) : undefined;
     const body =
-      kind === 'pdf'
+      word?.body ??
+      (kind === 'pdf'
         ? await extractPdf(bytes, signal)
-        : kind === 'word'
-          ? await readWordOutline(file, bytes, maxCharacters)
-          : new TextDecoder('utf-8', { fatal: true }).decode(bytes);
+        : new TextDecoder('utf-8', { fatal: true }).decode(bytes));
     signal.throwIfAborted();
     if (!body.trim() || body.includes('\0')) throw Error('附件「' + name + '」没有可用正文。');
     this.total += body.length;
     if (this.total > maxCharacters) throw Error('文档正文总计超过 12 万字，请拆分后再试。');
     this.verify();
-    this.documents.push({ name, body, kind });
+    this.documents.push({ name, body, kind, grids: word?.grids });
     return '已读取「' + name + '」正文，共 ' + body.length + ' 字。';
   };
 }

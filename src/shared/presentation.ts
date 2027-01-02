@@ -185,6 +185,7 @@ export interface SlideContent {
   chart?: SlideChart;
   background: string;
   blocks: SlideBlock[];
+  table?: string[][];
   paragraphs: string[];
   notes: string;
   textOnly: boolean;

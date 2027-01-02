@@ -22,6 +22,7 @@ module.exports = ({
   scratch,
   orchestrate,
   inspectOfficeFile,
+  readPresentation,
   patchOfficeFile,
   outlineDocuments,
   practiceReview,
@@ -1139,6 +1140,217 @@ module.exports = ({
     );
     fs.writeFileSync(file, await zip.generateAsync({ type: 'nodebuffer' }));
   };
+
+  const gridRows = [
+    ['项目', '负责人', '预算上限', '截止日期', '验收条件'],
+    ['北区', '李梅', '8 万元', '8 月 20 日', '复核签字后方可发货'],
+    ['南区', '周宁', '12 万元', '9 月 15 日', '未完成抽检不得放行'],
+    ['西区', '王芳', '15 万元', '10 月 10 日', '验收通过方可付款']
+  ];
+  async function gridInput(kind, rows, span = false) {
+    const file = path.join(folder(), '交付计划.' + kind);
+    if (kind === 'docx') {
+      await word(file, [
+        ['交付计划', 'Title'],
+        ['执行分工', 'Heading1']
+      ]);
+      const zip = await JSZip.loadAsync(fs.readFileSync(file));
+      const table =
+        '<w:tbl>' +
+        rows
+          .map(
+            (row, r) =>
+              '<w:tr>' +
+              row
+                .map(
+                  (value, c) =>
+                    '<w:tc>' +
+                    (span && r === 1 && c === 0 ? '<w:tcPr><w:gridSpan w:val="2"/></w:tcPr>' : '') +
+                    '<w:p><w:r><w:t>' +
+                    value +
+                    '</w:t></w:r></w:p></w:tc>'
+                )
+                .join('') +
+              '</w:tr>'
+          )
+          .join('') +
+        '</w:tbl>';
+      const doc = await zip.file('word/document.xml').async('string');
+      zip.file('word/document.xml', doc.replace('</w:body>', table + '</w:body>'));
+      fs.writeFileSync(file, await zip.generateAsync({ type: 'nodebuffer' }));
+    } else {
+      const md = rows.map((row) => '| ' + row.map((v) => v.replaceAll('|', '\\|')).join(' | ') + ' |');
+      md.splice(1, 0, '| ' + '--- | '.repeat(rows[0].length));
+      fs.writeFileSync(file, ['# 交付计划', '## 执行分工', ...md].join('\n'));
+    }
+    return file;
+  }
+  const gridPrompt =
+    '根据附件制作 2 页 PPT，保留负责人、预算上限、截止日期和验收条件，不要联网，同时导出一份 PDF。';
+  test('6. document tables keep row identities, units and conditions across native PPT, PDF, recoloring and a targeted edit', async ({
+    browser
+  }) => {
+    for (const kind of ['docx', 'md']) {
+      const file = await gridInput(kind, gridRows);
+      const bytes = fs.readFileSync(file);
+      const task = orchestrate(browser, [], { workspace: folder() });
+      const initial = await fromFiles(task, [file], gridPrompt);
+      assert.equal(initial.runStatus, 'completed', initial.content);
+      assert.equal(initial.usage?.totalTokens ?? 0, 0);
+      assert.equal(initial.artifacts.length, 2);
+      const [original, pdf] = initial.artifacts;
+      const before = fs.readFileSync(original);
+      const [cover, page] = (await readPresentation(original, before)).slides;
+      assert.equal(cover.paragraphs[0], '交付计划');
+      assert.deepEqual(page.table, gridRows);
+      assert(page.editing.native && !page.textOnly);
+      assert.equal(page.editing.tables.length, 1);
+      assert(page.editing.tables[0].rows.flat().every((cell) => cell.editable));
+      const texts = page.blocks.filter((b) => b.text).map((b) => b.text);
+      for (const [r, row] of gridRows.entries()) {
+        if (!r) continue;
+        assert(
+          page.notes.includes(kind === 'docx' ? '第 1 张表 · 第 ' + (r + 1) + ' 行' : '第 ' + (r + 4) + ' 行')
+        );
+        assert(page.notes.includes('负责人：' + row[1] + '；预算上限：' + row[2]));
+        assert(row.every((value) => texts.includes(value)));
+      }
+      assert.equal(fs.readFileSync(pdf, 'latin1').match(/\/Type\s*\/Page\b/g)?.length, 2);
+      const run = async (prompt) => {
+        const result = (await task.run('auto', prompt)).messages.at(-1);
+        assert.equal(result.runStatus, 'completed', result.content);
+        return result.artifacts[0];
+      };
+      const themed = await run('整份换成暖色调，保留原稿。');
+      const second = (await readPresentation(themed, fs.readFileSync(themed))).slides[1];
+      assert.deepEqual(second.table, gridRows);
+      assert.equal(second.notes, page.notes);
+      assert.notEqual(second.background, page.background);
+      const revised = await run('第2页表格里「北区」的「负责人」从「李梅」改为「周琪」。');
+      const changed = (await readPresentation(revised, fs.readFileSync(revised))).slides[1];
+      const next = structuredClone(gridRows);
+      next[1][1] = '周琪';
+      assert.deepEqual(changed.table, next);
+      assert.match(await run('把刚才的 PPT 导出为 PDF。'), /\.pdf$/iu);
+      assert(fs.readFileSync(original).equals(before));
+      assert(fs.readFileSync(file).equals(bytes));
+    }
+  });
+  test('6. document tables independently reject a swapped budget, missing condition and hidden frame', async ({
+    browser
+  }) => {
+    const input = await gridInput('docx', gridRows);
+    const reply = await fromFiles(
+      orchestrate(browser, [], { workspace: folder() }),
+      [input],
+      '把附件整理成2页PPT，提炼要点。'
+    );
+    assert.equal(reply.runStatus, 'completed', reply.content);
+    const [file] = reply.artifacts;
+    const expected = [
+      { text: ['交付计划'] },
+      { text: ['执行分工', '来源：交付计划.docx', '02'], table: gridRows }
+    ];
+    await verifyPresentationPages(file, expected);
+    const part = 'ppt/slides/slide2.xml';
+    const zip = await JSZip.loadAsync(fs.readFileSync(file));
+    const xml = await zip.file(part).async('string');
+    for (const broken of [
+      xml.replace('8 万元', 'placeholder').replace('12 万元', '8 万元').replace('placeholder', '12 万元'),
+      xml.replace('未完成抽检不得放行', ''),
+      xml.replace('name="Intovo Table v1"', 'name="Intovo Table v1" hidden="1"')
+    ]) {
+      assert.notEqual(broken, xml);
+      zip.file(part, broken);
+      const out = path.join(folder(), '改动.pptx');
+      fs.writeFileSync(out, await zip.generateAsync({ type: 'nodebuffer' }));
+      await assert.rejects(verifyPresentationPages(out, expected), /表头|单元格/);
+    }
+  });
+  test('6. document tables paginate with repeated headers and keep blank cells, escaped pipes and source order', async ({
+    browser
+  }) => {
+    const rows = [
+      ['编号', '项目名称', '结论'],
+      ...Array.from({ length: 13 }, (_, i) => [
+        String(i + 1).padStart(3, '0'),
+        i === 1 ? '北区 | 二期' : '工程' + i,
+        i === 4 ? '' : i === 8 ? '暂缓签字' : '已审阅'
+      ])
+    ];
+    const input = await gridInput('md', rows);
+    const reply = await fromFiles(
+      orchestrate(browser, [], { workspace: folder() }),
+      [input],
+      '根据附件制作 3 页 PPT，保留全部内容。'
+    );
+    assert.equal(reply.runStatus, 'completed', reply.content);
+    const [file] = reply.artifacts;
+    const { slides } = await readPresentation(file, fs.readFileSync(file));
+    assert.equal(slides.length, 3);
+    for (const page of slides.slice(1)) assert.deepEqual(page.table[0], rows[0]);
+    assert.deepEqual(
+      slides.slice(1).flatMap((s) => s.table.slice(1)),
+      rows.slice(1)
+    );
+  });
+  test('6. document tables retain adjacent prose, numeric units in the header and the requested page count', async ({
+    browser
+  }) => {
+    const rows = [
+      ['试点区域', '负责人', '预算上限（万元）', '截止日期', '验收条件'],
+      ...Array.from({ length: 6 }, (_, i) => [
+        '站点' + (i + 1),
+        '陈佳',
+        String(8.5 + i),
+        '2027-03-1' + i,
+        '出库单与签收回单逐件匹配'
+      ])
+    ];
+    const input = await gridInput('md', rows);
+    const intro = '本轮限定普通包裹，暂不处理大件。';
+    const closing = '未完成复核前，不得扩大配送范围。';
+    const md = fs
+      .readFileSync(input, 'utf8')
+      .replace('## 执行分工', '## 试点范围\n' + intro + '\n## 执行分工');
+    fs.writeFileSync(input, md + '\n\n## 限制条件\n' + closing);
+    const result = await fromFiles(
+      orchestrate(browser, [], { workspace: folder() }),
+      [input],
+      '请根据附件做 4 页 PPT，保留全部内容，保留预算上限、负责人和截止日期，不要联网，不要导出 PDF。'
+    );
+    assert.equal(result.runStatus, 'completed', result.content);
+    assert.equal(result.usage?.totalTokens ?? 0, 0);
+    assert.equal(result.artifacts.length, 1);
+    const [file] = result.artifacts;
+    const { slides } = await readPresentation(file, fs.readFileSync(file));
+    assert.equal(slides.length, 4);
+    assert(slides[1].paragraphs.includes(intro));
+    assert.deepEqual(slides[2].table, rows);
+    assert(slides[3].paragraphs.includes(closing));
+  });
+  test('6. document tables do not fill missing required cells from adjacent records or guess merged columns', async ({
+    browser
+  }) => {
+    for (const [kind, r, c, value, issue] of [
+      ['docx', 2, 1, '', /负责人/],
+      ['md', 1, 3, '待定', /截止日期/],
+      ['md', 1, 2, '未提供', /预算上限/],
+      ['docx', 0, 1, '预算上限', /表头/],
+      ['docx', -1, 0, '', /合并/]
+    ]) {
+      const rows = structuredClone(gridRows);
+      if (r >= 0) rows[r][c] = value;
+      const file = await gridInput(kind, rows, r < 0);
+      const workspace = folder();
+      const result = await fromFiles(orchestrate(browser, [], { workspace }), [file], gridPrompt);
+      assert.notEqual(result.runStatus, 'completed');
+      assert.match(result.content, issue);
+      if (r > 0)
+        assert(result.content.includes(kind === 'docx' ? '第 1 张表 · 第 3 行' : '第 5 行'), result.content);
+      assert.deepEqual(fs.readdirSync(workspace), []);
+    }
+  });
 
   test('6. Word styles, short factual paragraphs and multiple sources survive without leaving the device', async ({
     browser
