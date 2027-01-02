@@ -26,6 +26,7 @@ import {
 import { narrationEdit, narrationPages, type NarrationEdit } from './slideNarration';
 import { speakerScripts } from './presentationSpeech';
 import { practiceReview } from './presentationGrounding';
+import { claimReview } from './presentationClaims';
 import { courseConflict } from './presentationCourse';
 import { presentationFacts } from './presentationFacts';
 import { rewriteFacts, rewriteIssue } from './rewriteIntegrity';
@@ -423,6 +424,7 @@ async function editsFor(
             ? '正文格式或长度异常'
             : (rewriteIssue(row.from, to, instruction.locked) ??
               practiceReview([row.from])(to) ??
+              claimReview([row.from])(to) ??
               courseConflict(deck.slides[0].paragraphs.join(' '), heading.from, to) ??
               facts.check(to) ??
               facts.missing());

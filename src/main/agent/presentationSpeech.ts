@@ -2,6 +2,7 @@ import { narrationProgress, type Draft, type Slide } from './presentationDraft';
 import type { LLMStreamResult } from './modelRouter';
 import { presentationFacts } from './presentationFacts';
 import { practiceReview } from './presentationGrounding';
+import { claimReview } from './presentationClaims';
 import type { PresentationWriter } from './presentationTurn';
 import { quantitativeClaims } from './rewriteIntegrity';
 
@@ -74,6 +75,7 @@ function grounded(text: string, page: Slide, basis: string, otherPages: readonly
     return false;
   if (
     practiceReview([basis])(text) ||
+    claimReview([basis])(text) ||
     presentationFacts(basis).check(text, { heading: page.title, notes: true })
   )
     return false;

@@ -606,6 +606,37 @@ module.exports = ({
     );
     assert.doesNotMatch(file.slides.flatMap((s) => s.paragraphs).join(''), /录音/);
   });
+  test('6. presentation claims in an expanded speaker script trigger a retry only for its own page', async ({
+    browser
+  }) => {
+    const task = orchestrate(
+      browser,
+      [
+        draft(pages.slice(0, 4)),
+        [
+          numbered(1),
+          numbered(2) + '研究表明每个备份方案都能彻底消除误删。',
+          numbered(3),
+          numbered(4),
+          numbered(5)
+        ].join('\n'),
+        (messages, tools) => {
+          assert.deepEqual(tools, []);
+          assert.deepEqual(messages.at(-1).content.match(/第 \d+ 页/gu), ['第 2 页']);
+          return numbered(2);
+        }
+      ],
+      { workspace: folder() }
+    );
+    const answer = (await task.run('auto', '请制作5页照片备份培训PPT附讲稿')).messages.at(-1);
+    assert.equal(answer.runStatus, 'completed', answer.content);
+    const [file] = answer.artifacts;
+    const actual = await readPresentation(file, fs.readFileSync(file));
+    assert.deepEqual(
+      actual.slides.map((s) => s.notes),
+      scripts
+    );
+  });
   test('6. slide order keeps folios and progress aligned with visible positions on ordinary text slides', async ({
     browser
   }) => {

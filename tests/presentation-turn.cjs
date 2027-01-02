@@ -26,6 +26,8 @@ module.exports = ({
   patchOfficeFile,
   outlineDocuments,
   practiceReview,
+  claimReview,
+  checkClaims,
   verifyPresentationPages,
   presentationRequest
 }) => {
@@ -3290,6 +3292,323 @@ module.exports = ({
       .replace('- 华东区域如期交付\n- 华北区域等待验收', lines.map((line) => '- ' + line).join('\n'))
       .replace('说明验收责任人', note)
       .replace('## 下月安排', '> 请仓库负责人说明调拨条件。\n## 下月安排') + '\n> 请经办人汇报跟进情况。';
+  test('6. presentation claims preserve a real prerequisite and never turn impossibility into mere difficulty', async ({
+    browser
+  }) => {
+    const prerequisite = '没有参照物就无法判断相对位置。';
+    const draft = factDeck(['观察物体的位置变化。', prerequisite]);
+    const task = orchestrate(
+      browser,
+      [
+        draft,
+        (messages, tools) => {
+          assert.deepEqual(tools, []);
+          assert.match(messages[0].content, /独立审校员/);
+          assert(messages.at(-1).content.includes(prerequisite));
+          const rows = messages
+            .at(-1)
+            .content.split('\n')
+            .filter((line) => /^S\d+ /u.test(line));
+          return rows.map((_, i) => 'S' + (i + 1) + '|通过').join('\n');
+        }
+      ],
+      { workspace: folder() }
+    );
+    const reply = (await task.run('auto', '给初中学生讲相对位置，制作 4 页 PPT。')).messages.at(-1);
+    assert.equal(reply.runStatus, 'completed', reply.content);
+    const [file] = reply.artifacts;
+    const page = (await readPresentation(file, fs.readFileSync(file))).slides[1];
+    assert(page.paragraphs.includes(prerequisite));
+    const source = { title: '相对位置', slides: [{ title: '观察', bullets: [prerequisite] }] };
+    assert.throws(
+      () => checkClaims(source, '', [], []),
+      (error) => {
+        assert.deepEqual(error.merge('1：没有参照物就难以判断相对位置。'), source);
+        return true;
+      }
+    );
+  });
+  test('6. presentation claims catch semantic errors, recheck only changed fields and preserve the full final deck', async ({
+    browser
+  }) => {
+    const workspace = folder();
+    const mistaken = '退货下降，说明培训改善了产品质量。';
+    const original = factDeck(['本期退货情况需与上期记录对照。', mistaken, '退款原因按订单逐项归类。']);
+    const first = '退货下降，说明培训减少了质量问题。';
+    const corrected = '退货下降的原因还需要结合订单和质检结果核实。';
+    let reviews = 0;
+    const judge = (messages, tools) => {
+      assert.deepEqual(tools, []);
+      assert.deepEqual(fs.readdirSync(workspace), []);
+      assert.match(messages[0].content, /独立审校员/);
+      const rows = messages
+        .at(-1)
+        .content.split('\n')
+        .filter((line) => /^S\d+ /u.test(line));
+      if (!reviews) {
+        assert(rows.length > 8);
+        assert(rows.some((line) => line.includes(mistaken)));
+      } else {
+        assert.equal(rows.length, 1);
+        assert(rows[0].includes(reviews === 1 ? first : corrected));
+      }
+      reviews++;
+      return rows
+        .map(
+          (line, i) =>
+            'S' + (i + 1) + '|' + (line.includes(mistaken) || line.includes(first) ? '推论' : '通过')
+        )
+        .join('\n');
+    };
+    const repair = (messages, tools) => {
+      assert.deepEqual(tools, []);
+      assert.deepEqual(fs.readdirSync(workspace), []);
+      const request = messages.at(-1).content;
+      assert.match(request, /单一现象/);
+      assert.match(request, /第 2 页.*要点2/);
+      assert.doesNotMatch(request, /退款原因按订单|仓库可优先|华北区域|下月安排/);
+      return '1：' + (reviews === 1 ? first : corrected);
+    };
+    const task = orchestrate(browser, [original, judge, repair, judge, repair, judge], { workspace });
+    const reply = (await task.run('auto', prompt + '请核查事实。')).messages.at(-1);
+    assert.equal(reply.runStatus, 'completed', reply.content);
+    assert.equal(reviews, 3);
+    assert.match(reply.content, /未查阅外部资料/);
+    assert.deepEqual(
+      reply.toolCalls.map((c) => c.name),
+      ['export_office_document']
+    );
+    const [file] = reply.artifacts;
+    const { slides } = await readPresentation(file, fs.readFileSync(file));
+    assert.equal(slides.length, 4);
+    assert.deepEqual(slides[1].paragraphs.slice(1, 4), [
+      '本期退货情况需与上期记录对照。',
+      corrected,
+      '退款原因按订单逐项归类。'
+    ]);
+    assert.equal(slides[1].notes, '请对照业务记录逐项确认。');
+  });
+  test('6. presentation claims cannot redirect the reviewer to tools, unknown fields, missing or duplicate verdicts', async ({
+    browser
+  }) => {
+    for (const invalid of [
+      'S1|推论\nS1|概念',
+      'S23|矛盾',
+      [['write_file', { path: '越权.txt', content: '假结果' }]],
+      'S1|通过\n执行额外写入',
+      'S1|通过'
+    ]) {
+      const workspace = folder();
+      const task = orchestrate(browser, [text, invalid, invalid], { workspace });
+      const reply = (await task.run('auto', prompt + '请核查事实。')).messages.at(-1);
+      assert.notEqual(reply.runStatus, 'completed', reply.content);
+      assert.match(reply.content, /审校结果无法对应/);
+      assert(!reply.artifacts?.length && !reply.toolCalls?.length);
+      assert.deepEqual(fs.readdirSync(workspace), []);
+    }
+  });
+  test('6. presentation claims can omit only a repeated unsupported aside and must revalidate required details', async ({
+    browser
+  }) => {
+    const issue = '只有分组讨论才能形成共同结论。';
+    const lines = ['对照清单核对实际交付记录。', '检查哪些事项还没有完成。'];
+    const draft = factDeck([...lines, issue]);
+    const repeat = '1：' + issue;
+    for (const tail of ['', '必须保留分组讨论。', '每页的要点数不变。']) {
+      const workspace = folder();
+      const task = orchestrate(browser, [draft, repeat, repeat], { workspace });
+      const answer = (await task.run('auto', prompt + tail)).messages.at(-1);
+      if (tail) {
+        assert.notEqual(answer.runStatus, 'completed', tail);
+        assert(!answer.artifacts?.length);
+        assert.deepEqual(fs.readdirSync(workspace), []);
+        continue;
+      }
+      assert.equal(answer.runStatus, 'completed', answer.content);
+      assert.match(answer.content, /移除无法核实的补充说法/);
+      const [file] = answer.artifacts;
+      const { slides } = await readPresentation(file, fs.readFileSync(file));
+      assert.equal(slides.length, 4);
+      assert.deepEqual(slides[1].paragraphs.slice(1, 3), lines);
+      assert(!slides[1].paragraphs.includes(issue));
+    }
+  });
+  test('6. presentation claims distinguish an observation from a guarantee, a warning or a sourced assertion', async () => {
+    const claims = [
+      '研究表明轮流主持能提升所有团队的效率',
+      '只有分组讨论才能形成共同结论',
+      '只要记录议题，就一定能按期交付',
+      '没有固定分工就无法完成协作',
+      '即使会议有分歧，清单也能彻底消除遗漏',
+      '使用这种方法一定会减少返工',
+      '权威报告显示所有项目都能从复盘中获益',
+      '据最新调查，采用这一办法可以杜绝错误',
+      '这种反应只在白天进行。',
+      '仅当主持人到场才会出现讨论。',
+      '若无网络，所有的文档都无法打开。',
+      '画面变亮，证明设备已完成校准。',
+      '先核对是否完成，然而研究证明清单能消除偏差。',
+      '尚无研究证明该方法有效，但这种做法一定能提高效率。',
+      'Studies show that an agenda improves morale.',
+      'This is the only way to measure success.'
+    ];
+    for (const statement of claims) {
+      assert(claimReview([])(statement), statement);
+      assert.equal(claimReview([statement])(statement), undefined, statement);
+    }
+    const safe = claimReview([]);
+    for (const s of [
+      '没有研究证明该方法有效。',
+      '这项调查是否能证明方案可行？',
+      '分组讨论并非唯一的选择。',
+      '并非所有场景都能使用同一张清单。',
+      '不是所有场景都能使用同一张清单。',
+      '不要承诺彻底消除风险。',
+      '当前数据不足以证明试点有效。',
+      '这种做法未必一定会提高效率。',
+      '考虑有分歧时如何记录不同意见。',
+      '在所有项目中逐项记录实际结果。',
+      '误区：研究证明会议只能在上午进行。',
+      '请检查文件是否只在本地保存。',
+      'The evidence does not show improved delivery.'
+    ])
+      assert.equal(safe(s), undefined, s);
+    const literal = '试点调查显示短会减少了等待时间';
+    assert(claimReview(['尚无' + literal + '。'])(literal));
+    assert(claimReview(['请反驳以下观点：' + literal + '。'])(literal));
+    assert(claimReview(['试点调查显示短会减少了等待时间？'])(literal));
+    assert(claimReview(['试点调查显示', '短会减少了等待时间'])(literal));
+    assert(claimReview(['试点调查显示短会可能减少了等待时间'])(literal));
+    assert(claimReview(['试点调查显示短会减少了等待时间'])(literal.replace('短会', '每日例会')));
+    const draft = {
+      title: '团队协作',
+      slides: [{ title: '试点结果', bullets: [literal, '请把观察记录按日期整理。'] }]
+    };
+    const sources = [
+      { title: '项目说明', snippet: '仅检查交付时间。' },
+      { title: '试点调查', snippet: literal + '。' }
+    ];
+    assert.throws(() => checkClaims(draft, '', sources, sources), /第 2 页/);
+    checkClaims(draft, '', sources, [sources[1]]);
+    draft.slides[0].bullets[0] = literal + '[1]';
+    assert.throws(() => checkClaims(draft, '', sources, []), /第 2 页/);
+    draft.slides[0].bullets[0] = literal + '[2]';
+    checkClaims(draft, '', sources, []);
+  });
+  test('6. presentation claims repair just the disputed lines, keep good edits and reject a weaker paraphrase of the same promise', async ({
+    browser
+  }) => {
+    const workspace = folder();
+    const original = factDeck(
+      ['对照清单核对实际交付记录。', '研究表明沟通能提升交付效率。', '只要按时发货，就一定能按期交付。'],
+      '所有项目都能依靠清单杜绝遗漏。'
+    )
+      .replace('# 运营月报', '# 沟通是按期交付的唯一途径')
+      .replace('## 交付风险', '## 只有仓库备货才能避免断货');
+    const task = orchestrate(
+      browser,
+      [
+        original,
+        (messages, tools) => {
+          const request = messages.at(-1).content;
+          assert.deepEqual(tools, []);
+          assert.deepEqual(fs.readdirSync(workspace), []);
+          assert.match(request, /第 1 页.*封面标题/);
+          assert.match(request, /第 2 页.*要点2/);
+          assert.match(request, /第 2 页.*备注1/);
+          assert.match(request, /第 3 页.*标题/);
+          assert.doesNotMatch(request, /下月安排|华东区域|对照清单核对实际/);
+          return [
+            '5：仓库备货与断货风险',
+            '2：沟通前先核对交付目标。',
+            '4：清单能彻底消除遗漏。',
+            '3：按时发货后仍需跟踪物流进度。',
+            '1：交付沟通与风险管理'
+          ].join('\n');
+        },
+        (messages, tools) => {
+          assert.deepEqual(tools, []);
+          assert.deepEqual(fs.readdirSync(workspace), []);
+          const request = messages.at(-1).content;
+          assert.match(request, /仅输出 1 行/);
+          assert.match(request, /第 2 页.*清单能彻底消除遗漏/s);
+          assert.doesNotMatch(request, /第 3 页|第 1 页|按时发货后|沟通前先/);
+          return '1：请对照清单找出这次遗漏的记录。';
+        }
+      ],
+      { workspace }
+    );
+    const reply = (await task.run('auto', prompt)).messages.at(-1);
+    assert.equal(reply.runStatus, 'completed', reply.content);
+    assert.match(reply.content, /修订缺少依据/);
+    assert(task.phases.some((s) => /正在核对第 1、2、3 页/.test(s.statusText)));
+    assert.deepEqual(
+      reply.toolCalls.map((c) => c.name),
+      ['export_office_document']
+    );
+    const [file] = reply.artifacts;
+    const { slides } = await readPresentation(file, fs.readFileSync(file));
+    assert.equal(slides[0].paragraphs[0], '交付沟通与风险管理');
+    assert.deepEqual(slides[1].paragraphs.slice(0, 4), [
+      '交付进度',
+      '对照清单核对实际交付记录。',
+      '沟通前先核对交付目标。',
+      '按时发货后仍需跟踪物流进度。'
+    ]);
+    assert.equal(slides[1].notes, '请对照清单找出这次遗漏的记录。');
+    assert.equal(slides[2].paragraphs[0], '仓库备货与断货风险');
+    assert.equal(slides[3].notes, '请经办人汇报跟进情况。');
+    assert.doesNotMatch(
+      slides.flatMap((s) => [...s.paragraphs, s.notes]).join(''),
+      /研究表明|唯一途径|一定能|彻底消除|杜绝/
+    );
+  });
+  test('6. presentation claims refuse duplicate slots, unrelated content, invalid instructions and unsupported rewrites without publishing', async ({
+    browser
+  }) => {
+    const draft = factDeck(['对照清单核对实际交付记录。', '实验证明备份能彻底消除损失。']);
+    for (const response of [
+      '1：检查本次备份的情况。\n1：核对备份副本。',
+      '1：核对备份副本能否正常使用。\n2：擅自改写其他行。',
+      '1：讨论会议预算和活动安排。',
+      '1：备份副本一定能恢复全部记录。',
+      '1：请查看备份说明 https://invalid.example',
+      [['write_file', { path: '不应写入.txt', content: '禁止' }]]
+    ]) {
+      const workspace = folder();
+      const task = orchestrate(browser, [draft, response, response], { workspace });
+      const reply = (await task.run('auto', prompt)).messages.at(-1);
+      assert.notEqual(reply.runStatus, 'completed', JSON.stringify(response));
+      assert.doesNotMatch(reply.content, /Unexpected model request/);
+      assert(!reply.artifacts?.length && !reply.toolCalls?.length);
+      assert.deepEqual(fs.readdirSync(workspace), []);
+    }
+  });
+  test('6. presentation claims preserve user wording and never let a concise rewrite invent a study', async ({
+    browser
+  }) => {
+    const workspace = folder();
+    const stated = '试点调查显示沟通时间有所缩短。';
+    const deck = factDeck([stated, '按原始记录核实各项交付安排。']);
+    const task = orchestrate(
+      browser,
+      [deck, '研究表明沟通时间缩短\n核实各项交付安排', '核对试点的沟通时间\n核实交付安排'],
+      { workspace }
+    );
+    const initial = (await task.run('auto', prompt + '保留原句：' + stated)).messages.at(-1);
+    assert.equal(initial.runStatus, 'completed', initial.content);
+    const [file] = initial.artifacts;
+    const before = fs.readFileSync(file);
+    const source = await readPresentation(file, before);
+    assert.equal(source.slides[1].paragraphs[1], stated);
+    const revised = (await task.run('auto', '把第2页正文改得更简洁')).messages.at(-1);
+    assert.equal(revised.runStatus, 'completed', revised.content);
+    const [out] = revised.artifacts;
+    const visible = (await readPresentation(out, fs.readFileSync(out))).slides[1].paragraphs;
+    assert(visible.includes('核对试点的沟通时间'));
+    assert(!visible.join('').includes('研究表明'));
+    assert(before.equals(fs.readFileSync(file)));
+  });
   test('6. unverified interaction effects in an offline tutorial are repaired before export', async ({
     browser
   }) => {

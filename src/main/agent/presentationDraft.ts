@@ -164,7 +164,7 @@ export function draftText(text: string) {
   return fenced && !fenced[1].includes('\x60\x60\x60') ? fenced[1] : body;
 }
 
-function checkedContent(text: string) {
+export function checkedContent(text: string) {
   const content = draftText(text);
   if (
     content.length > 50000 ||

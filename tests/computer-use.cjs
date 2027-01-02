@@ -23,6 +23,7 @@ buildSync({
       "export { exactPresentationPages, presentationBrief, presentationRequest } from './src/main/agent/presentationTurn'; " +
       "export { chartFollowUp } from './src/main/agent/chartFollowUp'; " +
       "export { practiceReview } from './src/main/agent/presentationGrounding'; " +
+      "export { claimReview, checkClaims } from './src/main/agent/presentationClaims'; " +
       "export { requestSteering, readSteeringReceipt } from './src/main/agent/liveSteering'; " +
       "export { dispatchPrompt } from './src/main/agent/promptReceipt'; " +
       "export { resolveMentionInput } from './src/main/agent/contextMentions'; " +
@@ -3618,6 +3619,7 @@ require('./presentation-data.cjs')({test, scratch, orchestrate, ActionObservatio
 require('./presentation-turn.cjs')({test, scratch, orchestrate, inspectOfficeFile, patchOfficeFile,
   readPresentation: require(bundle).readPresentation,
   practiceReview: require(bundle).practiceReview,
+  claimReview: require(bundle).claimReview, checkClaims: require(bundle).checkClaims,
   verifyPresentationPages: require(bundle).verifyPresentationPages, outlineDocuments: require(bundle).outlineDocuments,
   presentationRequest: require(bundle).presentationRequest});
 require('./output-content-turn.cjs')({ test, scratch, orchestrate });
