@@ -11,7 +11,10 @@ export function assertTaskPath(workspace: string, candidate: string) {
     }
   };
   const lexicalTarget = path.resolve(lexicalRoot, candidate);
-  const lexicalRelative = path.relative(lexicalRoot, lexicalTarget);
+  // The chooser may return /var/... while the guarded output directory was
+  // resolved to /private/var/... . Both spellings must pass the same boundary.
+  const base = lexicalTarget === root || lexicalTarget.startsWith(root + path.sep) ? root : lexicalRoot;
+  const lexicalRelative = path.relative(base, lexicalTarget);
   let current = path.resolve(root, lexicalRelative);
   if (path.isAbsolute(lexicalRelative)) throw new Error('隔离任务只可处理本次任务目录中的文件。');
   boundary(current);

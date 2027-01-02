@@ -608,7 +608,7 @@ module.exports = async function checkChatQueue(win, root, scratch, copied) {
     );
     await until(() => js('receiptClock.callbacks.length === 1'), 'Scheduled first receipt deadline');
     assert.equal(await js(select(composer) + '.value'), '修改中的独立草稿');
-    await activate('.attachment-preview button');
+    await activate('.attachment-preview button[aria-label^=移除]');
     await exists('.steering-notes li');
     await expectIds();
     const notes = () => runs[6].answer.steeringNotes.map((note) => note.text);

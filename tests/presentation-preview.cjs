@@ -192,7 +192,15 @@ module.exports = async function checkSlides(win, root, scratch, copied) {
       );
     }
     // Follow a user submission from an earlier page, including a late preview resize.
+    // Keep the slide taller than the viewport even with the compact composer.
+    win.setContentSize(390, 540);
+    await until(
+      "window.innerHeight===540 && el('.chat-scroll').scrollHeight>el('.chat-scroll').clientHeight+12"
+    );
     const chat = "el('.chat-scroll')";
+    // Let layout and the ResizeObserver settle before simulating a user scroll.
+    await js('new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(()=>resolve(true))))');
+    await js(chat + ".dispatchEvent(new WheelEvent('wheel',{bubbles:true,deltaY:-500}))");
     await js(chat + '.scrollTop=0');
     await until("!!el('.chat-jump')");
     await key('Enter');

@@ -7,7 +7,9 @@ import { SourcePreview } from './SourcePreview';
 import { attachSourceQuote } from './SourceQuotes';
 import './sourceNavigation.css';
 
+const noFiles: string[] = [];
 interface Props {
+  onFile?: (file: string) => void;
   model: WorkbenchState;
   message: ChatMessage;
   sessionId: string;
@@ -17,7 +19,15 @@ interface Props {
 }
 
 /** Text and diagnostic links share exactly the same preview and draft insertion. */
-export function SourceNavigation({ message, sessionId, model, logId, onOpenPreview, tableExport }: Props) {
+export function SourceNavigation({
+  message,
+  sessionId,
+  model,
+  logId,
+  onFile,
+  onOpenPreview,
+  tableExport
+}: Props) {
   const [selected, setSelected] = useState<SourceReference>();
   const references =
     model.desktopAvailable && !message.inherited && model.currentSession?.id === sessionId
@@ -55,6 +65,16 @@ export function SourceNavigation({ message, sessionId, model, logId, onOpenPrevi
         <RichMarkdownView
           text={message.content}
           references={references}
+          files={onFile ? (message.artifacts ?? noFiles) : undefined}
+          onFile={async (link) => {
+            if (link.action === 'preview') return onFile?.(link.path);
+            if (link.action === 'ambiguous')
+              return model.flashBanner('有多个同名文件，请在回复下方按完整路径选择。');
+            const found = await window.pilotAPI
+              .locateDelivery({ sessionId, messageId: message.id, file: link.path })
+              .catch(() => false);
+            if (!found) model.flashBanner('未能在工作目录中定位唯一文件，请核对文件名和保存位置。');
+          }}
           onSource={setSelected}
           onOpenPreview={onOpenPreview}
           tableExport={tableExport}

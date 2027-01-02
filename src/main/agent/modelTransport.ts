@@ -138,6 +138,10 @@ export async function modelErrorText(response: Response) {
   }
 }
 
+export function exceedsContextWindow(detail: string) {
+  return /exceed_context_size|context_length_exceeded|maximum context length|available context size|too many tokens|context window|input (?:is )?too long|上下文.{0,20}(?:超|上限|过长)|超出.{0,10}上下文/i.test(detail);
+}
+
 export async function assertModelResponse(response: Response, errorText?: string): Promise<void> {
   if (response.ok) return;
   const raw = errorText ?? await modelErrorText(response);
@@ -151,9 +155,7 @@ export async function assertModelResponse(response: Response, errorText?: string
       /额度不足|余额不足|免费额度已用完|余额已用尽|exceeded your current quota|out of credits/i.test(raw));
   const contextLengthExceeded =
     response.status === 400 &&
-    /exceed_context_size|context_length_exceeded|maximum context length|available context size|too many tokens|context window/i.test(
-      `${apiCode} ${raw}`
-    );
+    exceedsContextWindow(raw);
   const detail = response.status === 401 ? '认证失败，请检查 API Key 与服务地址是否匹配。'
     : quotaExhausted ? '服务额度不足，请检查账户额度。'
     : contextLengthExceeded ? '当前会话上下文超出模型窗口上限，请点击「压缩上下文」或新建会话后重试。'

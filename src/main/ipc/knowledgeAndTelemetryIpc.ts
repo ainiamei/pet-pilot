@@ -64,7 +64,7 @@ export function registerKnowledgeAndTelemetryIpc(deps: KnowledgeAndTelemetryIpcD
   // Safe Inline SVG/CSV Artifact Preview
   ipcMain.handle('pilot:preview-artifact-inline', (_e, params: { sessionId: string; file: string }) => {
     const sess = store.getSession(params.sessionId);
-    if (!sess || !params.file) return null;
+    if (!sess || !params.file || !sess.messages.some((message) => message.artifacts?.includes(params.file))) return null;
     const resolved = path.isAbsolute(params.file)
       ? params.file
       : path.resolve(sess.currentCwd || sess.workspaceDir, params.file);

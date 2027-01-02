@@ -66,7 +66,7 @@ export function trimMessagesToTokenBudget(
   messages: Record<string, any>[],
   maxTokenBudget: number
 ): Record<string, any>[] {
-  const budget = Math.max(1200, Math.floor(maxTokenBudget));
+  const budget = Math.max(256, Math.floor(maxTokenBudget));
   if (estimateConversationTokens(messages) <= budget) return messages;
 
   const hasLeadingSystem = messages[0]?.role === 'system';
@@ -93,43 +93,34 @@ export function trimMessagesToTokenBudget(
   const measureAll = () =>
     (systemMsg ? estimateMessageTokens(systemMsg) : 0) + estimateConversationTokens(body);
 
-  // Pass 2: Drop oldest completed turns (grouped so assistant tool_calls + tool responses stay paired)
-  let dropped = 0;
-  while (measureAll() > budget && body.length > 2) {
-    // Find the start of the second user turn if available, or drop one valid atomic unit from index 0
-    let dropCount = 1;
-    if (body[0]?.role === 'user') {
-      // Drop user + any following assistant/tool turns before the next user message (if another user exists)
-      const nextUserIdx = body.findIndex((m, idx) => idx > 0 && m.role === 'user');
-      if (nextUserIdx > 0 && body.length - nextUserIdx >= 1) {
-        dropCount = nextUserIdx;
-      }
-    } else if (body[0]?.role === 'assistant' && Array.isArray(body[0].tool_calls) && body[0].tool_calls.length > 0) {
-      while (dropCount < body.length && body[dropCount]?.role === 'tool') {
-        dropCount++;
-      }
+  // Drop whole older turns, then older tool exchanges within the last
+  // turn. Never separate a tool result from its call or drop the current user.
+  while (measureAll() > budget) {
+    const nextUser = body.findIndex((m, idx) => idx > 0 && m.role === 'user');
+    if (nextUser > 0) {
+      body.splice(0, nextUser);
+      continue;
     }
-    if (dropCount >= body.length) break;
-    body = body.slice(dropCount);
-    dropped += dropCount;
+    const start = body[0]?.role === 'user' ? 1 : 0;
+    let end = start + 1;
+    while (body[end]?.role === 'tool') end++;
+    if (end >= body.length) break;
+    body.splice(start, end - start);
   }
-
-  // Ensure we don't start body with an orphaned 'tool' message
-  while (body.length > 1 && body[0]?.role === 'tool') {
-    body = body.slice(1);
-    dropped++;
-  }
-
-  // Pass 3: If STILL over budget (e.g. a single huge web page or tool output in the current turn),
-  // cap oversized non-system message bodies proportionally so llama-server NEVER throws HTTP 400!
+  // Preserve short instructions even when one observation is very long.
   if (measureAll() > budget) {
     const sysTok = systemMsg ? estimateMessageTokens(systemMsg) : 0;
-    const availChars = Math.max(1200, Math.floor((budget - sysTok) * 1.6));
-    const perMsgCap = Math.max(400, Math.floor(availChars / Math.max(1, body.length)));
-    body = body.map((m) => {
+    const overhead = estimateConversationTokens(body.map(m =>
+      typeof m.content === 'string' ? { ...m, content: '' } : m));
+    const available = Math.max(96, Math.floor((budget - sysTok - overhead) * 1.65));
+    const reserve = body[0]?.role === 'user' && typeof body[0].content === 'string'
+      ? Math.min(body[0].content.length, Math.floor(available * 0.65)) : 0;
+    const share = Math.floor((available - reserve) / Math.max(1, body.length - (reserve ? 1 : 0)));
+    body = body.map((m, index) => {
+      const perMsgCap = Math.max(96, !index && reserve ? (body.length === 1 ? available : reserve) : share);
       if (typeof m.content === 'string' && m.content.length > perMsgCap) {
         const head = Math.floor(perMsgCap * 0.7);
-        const tail = Math.max(80, perMsgCap - head - 40);
+        const tail = Math.max(10, perMsgCap - head - 40);
         return {
           ...m,
           content: `${m.content.slice(0, head)}\n...[已按窗口上限截断 ${m.content.length - head - tail} 字]...\n${m.content.slice(-tail)}`
@@ -141,12 +132,6 @@ export function trimMessagesToTokenBudget(
 
   const out: Record<string, any>[] = [];
   if (systemMsg) out.push(systemMsg);
-  if (dropped > 0) {
-    out.push({
-      role: 'user',
-      content: `[提示：更早的 ${dropped} 条历史消息已按模型上下文窗口自动折叠，请基于当前最新请求与最近工具结果作答。]`
-    });
-  }
   out.push(...body);
   return out;
 }

@@ -1,5 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { pathToFileURL } from 'node:url';
+import { chatPreview, locateDelivery } from './store/chatPreview';
+import { isPreviewRequest } from '../shared/chatPreview';
 import {
   app,
   BrowserWindow,
@@ -1729,9 +1731,18 @@ function registerIPC(workers: readonly AgentOrchestrator[]): void {
     }
   });
 
-  ipcMain.handle('pilot:save-pasted-image', async (_e, bytes: Uint8Array) => {
+  const selectedFiles = new Set<string>();
+  const rememberSelection = (file: string) => {
+    if (!path.isAbsolute(file) || file.includes('\0') || file.length > 8192) return;
+    selectedFiles.delete(file);
+    selectedFiles.add(file);
+    if (selectedFiles.size > 512) selectedFiles.delete(selectedFiles.values().next().value ?? '');
+  };
+  ipcMain.handle('pilot:save-pasted-image', async (event, bytes: Uint8Array) => {
     try {
-      return { ok: true, image: await savePastedImage(bytes) };
+      const image = await savePastedImage(bytes);
+      if (canAccessDrafts(event)) rememberSelection(image.path);
+      return { ok: true, image };
     } catch (error) {
       return { ok: false, error: (error as Error).message };
     }
@@ -1917,6 +1928,41 @@ function registerIPC(workers: readonly AgentOrchestrator[]): void {
   });
   ipcMain.handle('pilot:load-workbench-drafts', (event) =>
     canAccessDrafts(event) ? workbenchDrafts.load() : draftAccessDenied);
+  ipcMain.handle('pilot:chat-file-selected', (event, file: unknown) => {
+    if (canAccessDrafts(event) && typeof file === 'string') rememberSelection(file);
+  });
+  const allowedChatFile = (event: Electron.IpcMainInvokeEvent, raw: unknown) => {
+    if (!canAccessDrafts(event) || !isPreviewRequest(raw)) return;
+    if (!raw.sessionId) {
+      if (selectedFiles.has(raw.file)) return raw;
+      const state = workbenchDrafts.load();
+      if (state.ok && state.archive && Object.values(state.archive.drafts).some(draft =>
+        draft.attachments.includes(raw.file) || draft.images.some(image => image.path === raw.file))) return raw;
+      return;
+    }
+    const session = store.getSession(raw.sessionId);
+    if (!session?.messages.some(item => item.attachments?.includes(raw.file) || item.artifacts?.includes(raw.file))) return;
+    return { ...raw, file: path.resolve(session.currentCwd || session.workspaceDir, raw.file) };
+  };
+  ipcMain.handle('pilot:chat-file-preview', (event, raw: unknown) => {
+    const target = allowedChatFile(event, raw);
+    return target ? chatPreview(target) : { kind: 'error', message: '请重新选择文件，或从原会话中打开。' };
+  });
+  ipcMain.handle('pilot:locate-delivery', async (event, raw: unknown) => {
+    if (!canAccessDrafts(event) || !isPreviewRequest(raw) || !raw.sessionId ||
+        !('messageId' in raw) || typeof raw.messageId !== 'string') return false;
+    const session = store.getSession(raw.sessionId);
+    const target = session && await locateDelivery(session, raw.messageId, raw.file);
+    if (!target) return false;
+    shell.showItemInFolder(target);
+    return true;
+  });
+  ipcMain.handle('pilot:chat-file-reveal', async (event, raw: unknown) => {
+    const target = allowedChatFile(event, raw);
+    if (!target || !(await fs.promises.lstat(target.file).catch(() => undefined))?.isFile()) return false;
+    shell.showItemInFolder(target.file);
+    return true;
+  });
   ipcMain.handle('pilot:save-workbench-drafts', (event, archive: unknown, flush?: unknown) => {
     if (!canAccessDrafts(event)) return draftAccessDenied;
     const pending = workbenchDrafts.save(archive, flush);

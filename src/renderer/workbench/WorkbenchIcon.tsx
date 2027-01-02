@@ -1,6 +1,16 @@
 import type { ReactElement } from 'react';
 
 const icons = {
+  plus: 'M5 12h14M12 5v14',
+  arrowUp: 'M12 20V4m-7 7 7-7 7 7',
+  file: 'M6 2h8l5 5v15H5V2h1Zm7 0v6h6M8 12h8M8 16h6',
+  paperclip: 'M20 11 10 21a6 6 0 0 1-8-8L13 2a4 4 0 0 1 6 6L8 19a2 2 0 0 1-3-3L15 6',
+  image: 'M5 3h14a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2Zm-2 14 6-6 5 5 3-3 4 4M15 7a1.5 1.5 0 1 0 .01 0',
+  shield: 'M12 2 4 5v6c0 5 3.6 9 8 11 4.4-2 8-6 8-11V5l-8-3Zm-3 10 2 2 4-5',
+  table: 'M3 4h18v16H3zM3 10h18M3 15h18M10 10v10',
+  expand: 'M4 10V4h6m4 0h6v6m0 4v6h-6M4 14v6h6',
+  at: 'M16 12a4 4 0 1 1-8 0 4 4 0 0 1 8 0Zm0-4v6c0 4 6 2 6-2a10 10 0 1 0-5 8.7',
+  list: 'M9 5h12M9 12h12M9 19h12M3 5l1 1 2-2m-3 8 1 1 2-2m-3 8 1 1 2-2',
   quote: 'M10 5H3v8h4l-2 6h3l2-6V5Zm11 0h-7v8h4l-2 6h3l2-6V5Z',
   inbox: 'M3 13l3-9h12l3 9v6H3zM3 13h5l2 3h4l2-3h5M9 9h6',
   pause: 'M8 5v14M16 5v14',

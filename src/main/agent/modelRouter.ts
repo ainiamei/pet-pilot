@@ -1,5 +1,6 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
-import { assertModelResponse, compatibleModelEndpoint, isModelInterruption, modelBaseUrl, modelErrorText, modelFetch, modelStreamReader, streamInterruption } from './modelTransport';
+import { compactToolSpecsForLocalModel } from './contextBudget';
+import { assertModelResponse, exceedsContextWindow, compatibleModelEndpoint, isModelInterruption, modelBaseUrl, modelErrorText, modelFetch, modelStreamReader, streamInterruption } from './modelTransport';
 import { clearProviderFailure, markProviderUnavailable, providerUnavailable } from './modelAvailability';
 import { AIModelConfig, ModelProfile, TokenUsage } from '../../shared/types';
 import type { ThinkingBlock } from './adaptiveThinking';
@@ -369,8 +370,11 @@ export class ModelRouter {
       Boolean(reasoningParams.cloudDisableThinking) &&
       /dashscope|qwen3|qwq|deepseek/i.test(`${cfg.baseUrl || ''} ${model}`);
     // Proactively keep local bundled llama-server requests within its finite ctx window
+    let outboundTools = tools;
+    const schemaTokens = () => outboundTools.length ? Math.ceil(JSON.stringify(outboundTools).length / 1.8) : 0;
+    let retryOutput: number | undefined;
     let outboundMessages = bundled
-      ? trimMessagesToTokenBudget(cleanMessages, 11_000)
+      ? trimMessagesToTokenBudget(cleanMessages, Math.max(1600, 11_000 - schemaTokens()))
       : normalizedMessages;
     let contextTrimRetries = 0;
 
@@ -406,6 +410,7 @@ export class ModelRouter {
           bodyObj.max_tokens = 512;
         }
       }
+      if (retryOutput) bodyObj.max_tokens = Math.min(Number(bodyObj.max_tokens) || retryOutput, retryOutput);
       if (disableOllamaThinking) bodyObj.reasoning_effort = 'none';
       else if (allowReasoningEffort && reasoningParams.cloudReasoningEffort) {
         bodyObj.reasoning_effort = reasoningParams.cloudReasoningEffort;
@@ -417,7 +422,7 @@ export class ModelRouter {
         bodyObj.stream_options = { include_usage: true };
       }
       if (tools.length > 0) {
-        bodyObj.tools = tools;
+        bodyObj.tools = outboundTools;
         bodyObj.tool_choice = 'auto';
       }
 
@@ -445,19 +450,22 @@ export class ModelRouter {
           includeUsage = false;
           continue;
         }
-        if (
-          contextTrimRetries < 2 &&
-          /exceed_context_size|context_length_exceeded|maximum context length|available context size|too many tokens/i.test(errorText)
-        ) {
-          contextTrimRetries++;
-          const ctxMatch = /available context size\s*\((\d+)\s*tokens?\)|maximum context length is\s*(\d+)/i.exec(errorText);
-          const serverCtx = ctxMatch ? Number(ctxMatch[1] || ctxMatch[2]) : 0;
-          const currentEst = estimateConversationTokens(outboundMessages);
-          const safeBudget =
-            serverCtx > 1000
-              ? Math.max(1600, Math.floor(serverCtx * (contextTrimRetries === 1 ? 0.58 : 0.38)))
-              : Math.max(1600, Math.floor(currentEst * 0.5));
-          outboundMessages = trimMessagesToTokenBudget(outboundMessages, safeBudget);
+        if (contextTrimRetries < 2 && exceedsContextWindow(errorText)) {
+          const first = ++contextTrimRetries === 1;
+          const match = /(?:available context size|maximum context length|context window(?: size)?)\s*(?:is|of|:|=)?\s*\(?([\d,]+)/i.exec(errorText);
+          const limit = Number(match?.[1].replaceAll(',', ''));
+          const estimate = estimateConversationTokens(outboundMessages);
+          const previous = JSON.stringify([outboundMessages, outboundTools, bodyObj.max_tokens]);
+          outboundTools = compactToolSpecsForLocalModel(tools, first ? 56 : 24, first ? 20 : 8);
+          const window = limit >= 512 ? limit : estimate + schemaTokens() + 1024;
+          retryOutput = Math.min(Number(bodyObj.max_tokens) || 4096,
+            Math.max(128, Math.floor(window * (first ? 0.22 : 0.12))));
+          const budget = Math.min(estimate * (first ? 0.7 : 0.5),
+            window * (first ? 0.9 : 0.7) - retryOutput - schemaTokens());
+          outboundMessages = trimMessagesToTokenBudget(outboundMessages, budget);
+          if (previous === JSON.stringify([outboundMessages, outboundTools, retryOutput])) {
+            await assertModelResponse(res, errorText);
+          }
           continue;
         }
       }

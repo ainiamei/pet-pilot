@@ -733,6 +733,32 @@ export async function readWordOutline(file: string, snapshot: Buffer, limit: num
   return { body, grids: wordGrids(doc, elements, plain) };
 }
 
+/** Open the package once for a full, ordered template pass. Keep the same
+ * one-based paragraph indices as patchOfficeFile, including skipped fields. */
+export async function presentationParagraphs(file: string, signal: AbortSignal, snapshot?: Buffer) {
+  const { format, zip, members } = await openPackage(file, snapshot);
+  if (format !== 'pptx') throw Error('请选择 PPTX 模板。');
+  const pages = [];
+  for (const member of members) {
+    signal.throwIfAborted();
+    const doc = await readXml(zip, member.file, 'sld');
+    const items = paragraphs(doc, format);
+    const cells = slideCellTargets(doc, items);
+    pages.push(items.map((node, index) => {
+      const shape = node.parentNode?.parentNode;
+      const placeholder = shape && 'localName' in shape && shape.localName === 'sp'
+        ? nodes(shape as Element, 'ph')[0]?.getAttribute('type') : undefined;
+      return {
+        text: paragraphText(node).map(run => run.textContent ?? '').join(''),
+        fixed: Boolean(nodes(node, 'fld').length || nodes(node, 'hlinkClick').length ||
+          placeholder && ['dt', 'ftr', 'hdr', 'sldNum'].includes(placeholder)),
+        cell: cells.get(index + 1)
+      };
+    }));
+  }
+  return pages;
+}
+
 /** Read body paragraphs or stored cell values without the preview's pagination limit. */
 export async function readOfficeBody(file: string, limit: number, snapshot?: Buffer): Promise<string> {
   const { format, doc, zip, members } = await openPackage(file, snapshot);

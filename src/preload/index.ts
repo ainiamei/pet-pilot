@@ -28,9 +28,12 @@ const pilotAPI = {
   // File drag & drop path extraction (works across Electron 34+ on macOS & Windows)
   getFilePath(file: File): string {
     try {
-      return webUtils.getPathForFile(file);
+      const filePath = webUtils.getPathForFile(file);
+      // Only a native selection or drop carries a local path across the bridge.
+      if (filePath) void ipcRenderer.invoke('pilot:chat-file-selected', filePath).catch(() => {});
+      return filePath;
     } catch {
-      return (file as any).path || '';
+      return '';
     }
   },
 
@@ -169,6 +172,11 @@ const pilotAPI = {
     ipcRenderer.invoke('pilot:entity-graph-add-alias', params),
   previewPresentation: (params: import('../shared/presentation').PresentationTarget):
     Promise<import('../shared/presentation').PresentationPreview> => ipcRenderer.invoke('pilot:preview-presentation', params),
+  previewChatFile: (request: import('../shared/chatPreview').PreviewRequest):
+    Promise<import('../shared/chatPreview').ChatPreview> => ipcRenderer.invoke('pilot:chat-file-preview', request),
+  locateDelivery: (target:{sessionId:string;messageId:string;file:string}):Promise<boolean> => ipcRenderer.invoke('pilot:locate-delivery',target),
+  revealChatFile: (request: import('../shared/chatPreview').PreviewTarget): Promise<boolean> =>
+    ipcRenderer.invoke('pilot:chat-file-reveal', request),
   previewArtifactInline: (params: { sessionId: string; file: string }) =>
     ipcRenderer.invoke('pilot:preview-artifact-inline', params),
   getTelemetrySummary: () => ipcRenderer.invoke('pilot:telemetry-summary'),

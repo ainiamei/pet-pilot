@@ -186,7 +186,7 @@ module.exports = async function checkSteering(wc) {
     assert.equal(prompts[0].prompt, '新的输入');
     assert.equal(requests.length, 2);
     await until(() => js("document.querySelector('.composer-feedback')?.innerText.includes('未排队')"));
-    await js("document.querySelector('.attachment-preview button').click()");
+    await js("document.querySelector('.attachment-preview button[aria-label^=移除]').click()");
     await type('保留公式');
     await enter();
     await until(() => requests.length === 3);

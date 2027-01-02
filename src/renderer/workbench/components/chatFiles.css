@@ -1,0 +1,519 @@
+.wb-main .chat-viewport:has(.empty-hero) {
+  flex: 0 1 auto;
+  margin-top: auto;
+}
+.wb-main:has(> .file-side[open]) {
+  padding-inline-end: clamp(368px, 36vw, 660px);
+}
+.wb-main:has(.empty-hero) .chat-scroll {
+  height: auto;
+  min-height: 0;
+  flex: 0 1 auto;
+  margin-block-start: auto;
+  padding-block: 12px 6px;
+}
+.wb-main:has(.empty-hero) .chat-composer {
+  margin-block-end: auto;
+  padding-bottom: clamp(20px, 10vh, 90px);
+}
+.chat-scroll .empty-hero {
+  margin: 0 auto;
+  text-align: center;
+  min-height: 0;
+  padding: 0;
+}
+.chat-scroll .empty-hero h2 {
+  font-size: 1.65rem;
+  font-weight: 570;
+  letter-spacing: -0.03em;
+  line-height: 1.35;
+  color: var(--text);
+  margin: 0 0 10px;
+}
+.wb-main .chat-composer {
+  border: 0;
+  flex-shrink: 0;
+  min-width: 0;
+  padding: 10px clamp(12px, 3vw, 42px) 18px;
+}
+.chat-composer .composer-box {
+  background: var(--canvas);
+  border: 1px solid color-mix(in srgb, var(--text) 20%, transparent);
+  border-radius: 20px;
+  padding: 13px 12px 9px;
+}
+.chat-composer .composer-box:focus-within {
+  border-color: color-mix(in srgb, var(--text) 43%, transparent);
+  box-shadow: none;
+}
+.chat-composer .composer-textarea {
+  display: block;
+  field-sizing: content;
+  min-height: 40px;
+  max-height: min(230px, 30vh);
+  padding: 1px 5px;
+  font: inherit;
+  font-size: 15px;
+  line-height: 1.6;
+  user-select: text;
+  cursor: text;
+  overflow-y: auto;
+}
+.chat-composer .composer-textarea::placeholder {
+  color: var(--muted);
+}
+.chat-composer .composer-bar {
+  margin-top: 5px;
+  gap: 4px;
+}
+.chat-composer .composer-left,
+.chat-composer .composer-actions {
+  gap: 4px;
+}
+.chat-composer :is(.compose-plus, .mic-btn, .draft-clear),
+.compose-menu button {
+  background: none;
+  border: 0;
+  font: inherit;
+  color: var(--secondary);
+  cursor: pointer;
+}
+.chat-composer :is(.compose-plus, .mic-btn, .draft-clear),
+.chat-composer .composer-bar .send-round {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  width: 34px;
+  min-width: 34px;
+  height: 34px;
+  min-height: 34px;
+  padding: 0;
+  border-radius: 50%;
+  margin: 0;
+}
+.chat-composer .composer-bar .send-round {
+  background: var(--text);
+  color: var(--canvas);
+  border: 0;
+}
+.chat-composer .composer-bar .send-round:disabled {
+  opacity: 0.36;
+}
+.chat-composer .send-round span {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+}
+.chat-composer .send-round .wb-icon,
+.chat-composer .compose-plus .wb-icon {
+  width: 20px;
+  height: 20px;
+  stroke-width: 2;
+}
+.chat-composer .mic-btn .wb-icon {
+  width: 18px;
+  height: 18px;
+}
+.chat-composer .draft-clear .wb-icon {
+  width: 15px;
+  height: 15px;
+}
+.chat-composer .mic-btn.recording {
+  color: var(--danger-text);
+  background: var(--hover);
+}
+.chat-composer :is(.compose-plus, .mic-btn, .draft-clear, .mode-switch):hover,
+.compose-plus[aria-expanded='true'] {
+  background: var(--hover);
+}
+.mode-switch {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  border-radius: 9px;
+}
+.mode-switch .wb-icon {
+  position: absolute;
+  right: 7px;
+  pointer-events: none;
+  height: 13px;
+  width: 13px;
+  color: var(--muted);
+}
+.chat-composer .mode-switch select.mode-select {
+  field-sizing: content;
+  appearance: none;
+  background: transparent;
+  padding: 6px 25px 6px 8px;
+  border: 0;
+  cursor: pointer;
+  font-size: 13px;
+  min-width: 62px;
+  max-width: 146px;
+  line-height: 20px;
+}
+.compose-menu {
+  position: fixed;
+  z-index: 1500;
+  padding: 5px;
+  width: min(244px, calc(100vw - 16px));
+  border-radius: 15px;
+  color: var(--text);
+  background: var(--input);
+  box-shadow:
+    0 5px 25px var(--overlay-shadow),
+    0 0 0 1px var(--line);
+  overflow: auto;
+  overscroll-behavior: contain;
+}
+.compose-menu button {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 11px;
+  width: 100%;
+  min-height: 35px;
+  padding: 7px 10px;
+  font-size: 13px;
+  border-radius: 9px;
+  color: var(--text);
+  text-align: left;
+}
+.compose-menu button span {
+  flex: 1;
+}
+.compose-menu button small {
+  font-size: 11px;
+  color: var(--muted);
+}
+.compose-menu button .wb-icon {
+  width: 16px;
+  height: 16px;
+  color: var(--secondary);
+}
+.compose-menu button.new-group {
+  margin-top: 9px;
+}
+.compose-menu button.new-group::before {
+  content: '';
+  position: absolute;
+  top: -5px;
+  left: 5px;
+  right: 5px;
+  height: 1px;
+  background: var(--line);
+}
+.compose-menu button:hover,
+.compose-menu button:focus-visible,
+.chat-file:hover {
+  background: var(--hover);
+}
+:is(.compose-menu, .file-view, .chat-composer) :is(button, select, summary):focus-visible,
+.chat-file:focus-visible,
+.chat-image-open:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}
+.chat-composer details.conversation-usage {
+  display: block;
+  font-size: 12px;
+}
+.conversation-usage summary {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 5px;
+  width: fit-content;
+  margin-inline-start: auto;
+  min-height: 24px;
+  cursor: pointer;
+}
+.conversation-usage summary .wb-icon {
+  width: 14px;
+  height: 14px;
+}
+.conversation-usage[open] {
+  max-height: 20vh;
+  overflow: auto;
+}
+.conversation-usage[open] .usage-numbers {
+  margin: 5px 0;
+}
+.conversation-usage[open] summary .wb-icon:last-child {
+  transform: rotate(180deg);
+}
+.chat-file,
+.attachment-preview .chat-file {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+  max-width: 100%;
+  padding: 7px 9px;
+  background: var(--canvas);
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  color: var(--text);
+  font-size: 13px;
+  cursor: pointer;
+}
+.chat-file bdi {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.chat-file .wb-icon {
+  width: 17px;
+  height: 17px;
+  flex-shrink: 0;
+  color: var(--secondary);
+}
+.composer-attachments.attach-pills {
+  max-height: min(180px, 22vh);
+  overflow: auto;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.composer-attachments .attachment-preview {
+  max-width: min(300px, 100%);
+  min-width: 0;
+  padding: 0 3px 0 0;
+  border: 1px solid var(--line);
+  border-radius: 11px;
+  gap: 0;
+  background: var(--canvas);
+}
+.attachment-preview .chat-file {
+  border: 0;
+  min-height: 36px;
+}
+.attachment-preview .chat-file:hover,
+.attachment-preview button:hover {
+  background: var(--hover);
+}
+.attachment-preview button:last-child {
+  flex: none;
+  width: 26px;
+  height: 26px;
+  border-radius: 50%;
+}
+.chat-artifact-links[aria-label] {
+  align-items: center;
+}
+.chat-image-open {
+  display: block;
+  max-width: 100%;
+  border: 0;
+  background: none;
+  cursor: zoom-in;
+}
+.chat-image-open:empty {
+  display: none;
+}
+.chat-drop {
+  position: absolute;
+  inset: 8px;
+  z-index: 100;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  border: 2px dashed var(--accent);
+  border-radius: 16px;
+  pointer-events: none;
+  background: color-mix(in srgb, var(--canvas) 92%, transparent);
+  color: var(--accent-text);
+  font-weight: 600;
+}
+.file-view[open] {
+  display: flex;
+  flex-direction: column;
+  background: var(--canvas);
+  border: 0;
+  color: var(--text);
+  width: min(1160px, calc(100% - 28px));
+  height: calc(100% - 36px);
+  margin: auto;
+  padding: 0;
+  border-radius: 16px;
+  overflow: hidden;
+}
+.file-view.file-side[open] {
+  position: absolute;
+  inset: 0 0 0 auto;
+  width: clamp(368px, 36vw, 660px);
+  height: 100%;
+  max-height: none;
+  margin: 0;
+  border-radius: 0;
+  border-left: 1px solid var(--line);
+  z-index: 9;
+}
+.file-view::backdrop {
+  background: rgb(12 16 27 / 38%);
+}
+.file-view header,
+.file-tools,
+.file-pages {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.file-view header {
+  padding: 10px 12px 10px 17px;
+  border-bottom: 1px solid var(--line);
+}
+.file-view header strong {
+  flex: 1;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 14px;
+  font-weight: 600;
+}
+.file-tools {
+  font-size: 12px;
+  color: var(--muted);
+  padding: 7px 12px;
+  flex-wrap: wrap;
+}
+.file-tools select {
+  max-width: 100%;
+  color: var(--text);
+  padding: 6px 8px;
+  border: 1px solid var(--line);
+  background: var(--canvas);
+  border-radius: 7px;
+  font: inherit;
+}
+.file-pages {
+  margin-left: auto;
+  font-variant-numeric: tabular-nums;
+}
+.file-body {
+  overflow: auto;
+  min-width: 0;
+  flex: 1;
+  overscroll-behavior: contain;
+  user-select: text;
+}
+.file-body:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}
+.file-view p,
+.file-body pre {
+  padding: 18px;
+  white-space: pre-wrap;
+  word-break: break-word;
+  color: var(--text);
+  font: inherit;
+  line-height: 1.75;
+}
+.file-body img,
+.file-body video,
+.file-body audio {
+  display: block;
+  max-width: none;
+  margin: auto;
+}
+.file-body video,
+.file-body audio {
+  width: 100%;
+  max-height: 100%;
+}
+.file-body table {
+  border-spacing: 0;
+  min-width: 100%;
+  text-align: left;
+  font-size: 13px;
+  white-space: pre-wrap;
+}
+.file-body td,
+.file-body th {
+  min-width: 84px;
+  max-width: 360px;
+  border-right: 1px solid var(--line);
+  border-bottom: 1px solid var(--line);
+  padding: 9px 12px;
+  overflow-wrap: anywhere;
+  vertical-align: top;
+}
+.file-body th {
+  position: sticky;
+  top: 0;
+  background: var(--raised);
+}
+@media (max-height: 530px) {
+  .wb-main:has(.empty-hero) .chat-composer {
+    padding-bottom: 10px;
+  }
+  .chat-scroll .empty-hero h2 {
+    font-size: 19px;
+  }
+}
+.chat-composer .composer-footer {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px 12px;
+  margin-top: 6px;
+}
+.composer-footer .conversation-usage {
+  flex: 1;
+  min-width: 100px;
+  margin: 0;
+}
+.permission-switch {
+  display: inline-flex;
+  align-items: center;
+  position: relative;
+  border-radius: 7px;
+  color: var(--muted);
+}
+.permission-switch:hover {
+  background: var(--hover);
+}
+.permission-switch[data-full='true'] {
+  color: var(--danger-text);
+}
+.permission-switch .wb-icon {
+  width: 14px;
+  height: 14px;
+  position: absolute;
+  left: 6px;
+  pointer-events: none;
+}
+.permission-switch .wb-icon:last-child {
+  left: auto;
+  right: 5px;
+  width: 12px;
+}
+.permission-switch select {
+  border: 0;
+  appearance: none;
+  field-sizing: content;
+  background: transparent;
+  color: inherit;
+  font-size: 12px;
+  cursor: pointer;
+  padding: 5px 21px 5px 25px;
+  min-height: 28px;
+  border-radius: 7px;
+}
+.md-content a.delivery-link {
+  display: inline-block;
+  max-width: 100%;
+  color: var(--accent);
+  text-decoration: underline;
+  text-underline-offset: 3px;
+  overflow-wrap: anywhere;
+  user-select: text;
+}
+.md-content a.delivery-link:focus-visible {
+  outline: 2px solid currentColor;
+  outline-offset: 3px;
+}

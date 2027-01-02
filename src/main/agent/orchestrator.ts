@@ -4,6 +4,8 @@ import { runCadTurn } from './cadTurn';
 import { rememberWord, wordRequest } from './wordRequest';
 import { industryRequest } from '../manufacturing/intent';
 import { runIndustryTurn } from '../manufacturing/turn';
+import { resourceRequest, runResourceTurn, type FocusedInference } from './resourceTurn';
+import { templateTask, runTemplateTask } from './templatePresentation';
 import { runWordTurn } from './wordTurn';
 import type { LocalFileContext } from './localFileTurn';
 import { assertTaskPath } from './taskPath';
@@ -948,7 +950,15 @@ export class AgentOrchestrator {
     const cad = localFile && !industry && !wordEdit ? cadRequest(params.prompt, params.attachments, session?.messages.at(-1)) : undefined;
     const comparison = named?.fields && (!industry || (industry.task === 'bom' && !industry.clarify &&
       !/BOM|清单|Excel|标黄|表格|差异表/i.test(params.prompt))) ? named : undefined;
-    const fileTurn = comparison || industry || wordEdit || cad;
+    const directInput = !notes && !resume && !quoted && !params.remote && !params.skillId && !params.sourceContext &&
+      !params.imChoice && !params.research && !session?.goal && !session?.tabHandoffOrigin && !planModeActive;
+    const link = directInput && !params.attachments?.length && (mode === 'auto' || mode === 'chat' || mode === 'computer_use')
+      ? resourceRequest(params.prompt) : undefined;
+    const template = directInput && !link && (mode === 'auto' || mode === 'computer_use') &&
+      (localFile || params.attachments?.some(file => /\.pptx$/i.test(file)))
+      ? templateTask(params.prompt, params.attachments, session?.messages) : undefined;
+    const privateInput = Boolean(link?.local || (template || link) && /本地模型|离线|不(?:得|要)?(?:上传|外传|联网)|保密|local only/i.test(params.prompt));
+    const fileTurn = comparison || industry || wordEdit || cad || link || template;
     const imagePreview = resume || planModeActive || quoted || fileTurn ? undefined : imagePreviewIntent(params);
     const revisionFile = !quoted && !resume && !planModeActive && session && imageRevisionIntent(params)
       ? selectGeneratedImage(session.messages, { open: false }) : undefined;
@@ -1047,13 +1057,13 @@ export class AgentOrchestrator {
       !params.research && (mode === 'auto' || mode === 'chat' || linkedFollowUp(params)) ? terminalQuestion(params) : undefined;
     const ordinaryQuestion = !slashWorkflowExpansion?.matched && !params.attachments?.length &&
       (isOrdinaryChat(params.prompt, quoted) || Boolean((mentionPin || resolveTyped) && isMentionQuestion(params.prompt)));
-    const chatOnly = !!readChart || !pdfSource && !notes && !brief?.prompt && !chartChange && !slides && !savingTable && !pageLookup && !resume && !restricted && !imageRequest && !imagePreview && !searchRequest &&
+    const chatOnly = !!link || !!readChart || !pdfSource && !notes && !brief?.prompt && !chartChange && !slides && !savingTable && !pageLookup && !resume && !restricted && !imageRequest && !imagePreview && !searchRequest &&
       (mode === 'chat' || !!terminalRead || mixedRead || mode === 'auto' && !named && (ordinaryQuestion || literalQuestion) && !params.skillId && !params.sourceContext &&
         (!session.checkpoint || Boolean(session.tabHandoffOrigin && session.checkpoint.handedOffAction)) &&
         !session.goal && !session.plan?.some(({ status }) => status !== 'done'));
     const userMsg: ChatMessage = {
       id: userMessageId,
-      ...((industry || comparison) && { localOnly: true }),
+      ...((industry || comparison || privateInput) && { localOnly: true }),
       ...(wordEdit && 'source' in wordEdit && wordEdit.source.attachmentId === userMessageId && { wordFiles: [wordEdit.source] }),
       ...(slides && 'source' in slides && slides.source.attachmentId === userMessageId && { presentationFiles: [slides.source] }),
       role: 'user',
@@ -1393,7 +1403,23 @@ export class AgentOrchestrator {
             Boolean(settings.ai.requireApprovalForSensitive), abortController.signal, waiting),
           onPresenceChange: this.onPresenceChange, publishReply, registerUndo, markTool
         };
-        if (comparison) await runFieldComparison(comparison, turnSources, context);
+        if (link || template) {
+          const config = privateInput ? { ...settings.ai, modelMode: 'bundled' as const } : settings.ai;
+          const infer: FocusedInference | undefined = missingModel && !privateInput ? undefined : async (instruction, input, delta) => {
+            const system = [DEFAULT_REPLY_LANGUAGE, settings.ai.systemPrompt, instruction].filter(Boolean).join('\n');
+            const reply = await this.modelRouter.streamChatWithTools(config,
+              [{ role: 'system', content: system }, { role: 'user', content: input }], [], delta ?? (() => {}),
+              context.signal, undefined, { fastReply: true, onFirstResponse: markModel, onLocalStage,
+                documentDraft: Boolean(template), requiredQuote: input });
+            assistantMsg.usage = accumulateUsage(assistantMsg.usage, reply.usage);
+            session.tokenStats = accumulateUsage(session.tokenStats, reply.usage);
+            assistantMsg.bundledInference = assistantMsg.bundledInference !== false && reply.bundled === true;
+            return reply.content;
+          };
+          if (link) await runResourceTurn(link, context, infer, appendReply);
+          else if (template) await runTemplateTask(template, context, infer);
+        }
+        else if (comparison) await runFieldComparison(comparison, turnSources, context);
         else if (industry) await runIndustryTurn(industry, context);
         else if (wordEdit) await runWordTurn(wordEdit, context);
         else if (cad) await runCadTurn(cad, context);

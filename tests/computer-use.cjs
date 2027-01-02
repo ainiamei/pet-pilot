@@ -3713,6 +3713,7 @@ const server = createServer((request, response) => {
   response.end('<p>Fixture</p>');
 });
 
+require('./linked-documents.cjs')({ test, scratch, orchestrate, ...require(bundle) });
 require('./vision-context-turn.cjs')({ test, scratch, orchestrate });
 require('./ordered-lookup-turn.cjs')({ test, scratch, orchestrate });
 require('./presentation-layout.cjs')({test, scratch, orchestrate, exactPresentationPages: require(bundle).exactPresentationPages, presentationBrief: require(bundle).presentationBrief, presentationRequest: require(bundle).presentationRequest, readPresentation: require(bundle).readPresentation, presentationFollowUp: require(bundle).presentationFollowUp});
@@ -3763,6 +3764,8 @@ server.listen(0, '127.0.0.1', async () => {
     const selected = process.argv.includes('--harness2')
       ? [{ name: 'Harness² offline policy learning', run: () =>
           require('./harness2-runtime.cjs')({ browser, root, scratch, orchestrate, ...require(bundle) }) }]
+      : process.argv.includes('--live-template')
+      ? cases.filter(item => item.name.startsWith('live-template.'))
       : process.argv.includes('--live-presentation')
       ? [{ name: 'live. editable presentation with bundled inference', run: () =>
           require('./live-presentation.cjs')({ browser, root, scratch, orchestrate, ...require(bundle) }) }]

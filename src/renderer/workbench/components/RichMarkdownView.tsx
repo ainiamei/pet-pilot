@@ -1,3 +1,4 @@
+import type { DeliveryLink } from '../../../shared/deliveryLinks';
 import React, { useLayoutEffect, useMemo, useRef } from 'react';
 import { parseStreamingMarkdown, isPreviewableBlock } from '../../../shared/chatMarkdown';
 import { copyText } from '../../shared/copyText';
@@ -43,16 +44,18 @@ export function extractLatestArtifact(raw: string): PreviewArtifact | null {
 
 export const RichMarkdownView: React.FC<{
   text: string;
+  files?: readonly string[];
+  onFile?: (link: DeliveryLink) => void;
   references?: SourceReference[];
   onSource?: (ref: SourceReference) => void;
   onOpenPreview?: (artifact: PreviewArtifact) => void;
   tableExport?: TableExport;
-}> = ({ text, references, onSource, onOpenPreview, tableExport }) => {
+}> = ({ text, references, files, onFile, onSource, onOpenPreview, tableExport }) => {
   const container = useRef<HTMLDivElement>(null);
   const enableExcel = Boolean(tableExport);
   const rendered = useMemo(
-    () => ({ text, ...parseStreamingMarkdown(text, references, enableExcel) }),
-    [text, references, enableExcel]
+    () => ({ text, ...parseStreamingMarkdown(text, references, enableExcel, files) }),
+    [text, references, enableExcel, files]
   );
   // A selection can pin the old DOM past the last streaming update. Keep its
   // exact source with it, even if two versions produce the same HTML.
@@ -69,6 +72,13 @@ export const RichMarkdownView: React.FC<{
   const handleContainerClick = async (e: React.MouseEvent<HTMLDivElement>) => {
     if (!(e.target instanceof Element)) return;
     const target = e.target;
+    const delivery = target.closest<HTMLAnchorElement>('a.delivery-link');
+    if (delivery) {
+      e.preventDefault();
+      const link = visible.links[Number(delivery.dataset.delivery)];
+      if (link && (!e.detail || !hasTextSelection(e.currentTarget))) onFile?.(link);
+      return;
+    }
     const source = target.closest<HTMLButtonElement>('button.source-link');
     if (source) {
       const ref = references?.find((item) => !item.logId && item.id === source.dataset.sourceId);

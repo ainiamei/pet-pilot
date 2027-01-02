@@ -97,7 +97,7 @@ module.exports = async function checkChatCopy(win, root, scratch, copied) {
     await mouse('mousePressed', rect.left, 1);
     await mouse('mouseMoved', rect.right, 1);
     await mouse('mouseReleased', rect.right, 0);
-    assert.equal(await js('String(window.getSelection())'), expected);
+    assert.equal(await js('String(window.getSelection())'), expected, selector);
   };
   const copy = async (selector, expected) => {
     const length = copied.length;
@@ -206,13 +206,22 @@ async function checkLinkSelection(wc, js, select, copy) {
   const message = {
     id: 'links',
     role: 'assistant',
-    content: '[在线开发手册](' + link + ')\n\n' + url,
+    content:
+      '[在线开发手册](' +
+      link +
+      ')\n\n' +
+      url +
+      '\n\n配套文件：\n\n- [交付测试结果.pdf](file:///private/交付测试结果.pdf)（PDF 版）',
     runStatus: 'answered',
     artifacts: [file]
   };
   const opens = [];
   const open = (_event, target) => opens.push(target);
   ipcMain.on('pilot:open-external', open);
+  ipcMain.handle('pilot:chat-file-preview', (_event, request) => {
+    opens.push({ sessionId: request.sessionId, file: request.file });
+    return { bytes: 5, pages: 1, content: { kind: 'text', text: '已预览' } };
+  });
   ipcMain.handle('pilot:reveal-artifact', (_event, target) => {
     opens.push(target);
     return true;
@@ -223,11 +232,12 @@ async function checkLinkSelection(wc, js, select, copy) {
   };
   try {
     await js('window.showChecks(' + JSON.stringify(message) + ')');
-    for (let i = 0; i < 100 && !(await js("document.querySelectorAll('.md-content a').length===2")); i++)
+    for (let i = 0; i < 100 && !(await js("document.querySelectorAll('.md-content a').length===3")); i++)
       await delay(15);
     for (const [selector, text, target] of [
       ['.md-content a[href$="/docs"]', '在线开发', link],
       ['.md-content a[href$="/report"]', 'https://example', url],
+      ['.md-content .delivery-link', '交付测试', { sessionId: 'chat', file }],
       ['.chat-artifact-links[aria-label="交付文件"] button', '交付测试', { sessionId: 'chat', file }]
     ]) {
       await select(selector, text);
@@ -238,6 +248,9 @@ async function checkLinkSelection(wc, js, select, copy) {
       assert.deepEqual(opens, [], 'Selecting text must not open the link or file');
       await activateWithEnter(wc, js, selector);
       await assertOpened(target);
+      if (typeof target !== 'string') {
+        await js("document.querySelector('.file-view [aria-label=关闭预览]').click()");
+      }
       const center = await js(`(() => {
         getSelection().removeAllRanges();
         const rect = document.querySelector('${selector}').getBoundingClientRect();
@@ -245,9 +258,15 @@ async function checkLinkSelection(wc, js, select, copy) {
       })()`);
       await clickPoint(wc, center);
       await assertOpened(target);
+      if (typeof target !== 'string') {
+        await js("document.querySelector('.file-view [aria-label=关闭预览]').click()");
+        await js("document.querySelector('.chat-artifact-links [title=在文件夹中显示]').click()");
+        await assertOpened(target);
+      }
     }
   } finally {
     ipcMain.off('pilot:open-external', open);
+    ipcMain.removeHandler('pilot:chat-file-preview');
     ipcMain.removeHandler('pilot:reveal-artifact');
   }
   console.log(

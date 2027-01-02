@@ -13,7 +13,8 @@ import { SourceQuotes } from './SourceQuotes';
 import { focusPendingReview, removeSourceQuote, ReviewProgress, reviewProgressFor } from './ReviewComment';
 import { ControlledBrowserBar } from '../ControlledBrowserBar';
 import { WorkbenchIcon } from '../WorkbenchIcon';
-import { clipboardImageFiles, storePastedImage } from '../../shared/pastedImages';
+import { ComposerMenu, PermissionSwitch } from './ComposerMenu';
+import { FileButton, useChatFiles } from './ChatFiles';
 import { copyText } from '../../shared/copyText';
 import type { WorkbenchState } from '../useWorkbenchState';
 import { ToolbarButton, describeToolCall } from '../useWorkbenchState';
@@ -154,8 +155,8 @@ function CopyMessage({ text, label, notify }: { text: string; label: string; not
   }} />;
 }
 
-function ChatPrompt({ content, attachments, sourceContext, notify, onEdit }:
-  Pick<ChatMessage, 'content' | 'attachments' | 'sourceContext'> & { notify: WorkbenchState['flashBanner']; onEdit?: () => void }) {
+function ChatPrompt({ content, attachments, sourceContext, notify, onEdit, preview }:
+  Pick<ChatMessage, 'content' | 'attachments' | 'sourceContext'> & { notify: WorkbenchState['flashBanner']; onEdit?: () => void; preview: (file: string) => void }) {
   return <div className="prompt-row">
     {onEdit && <ToolbarButton icon="edit" label="编辑提问并新建分支" onClick={onEdit} />}
     {content && <CopyMessage text={content} label="复制提问" notify={notify} />}
@@ -163,9 +164,7 @@ function ChatPrompt({ content, attachments, sourceContext, notify, onEdit }:
       <div>{content}</div>
       {sourceContext && <details><summary>已授权的事件资料</summary><pre>{sourceContext}</pre></details>}
       {Boolean(attachments?.length) && <div className="attach-pills">
-        {attachments?.map((file) => <span className="attach-pill" key={file}>
-          {file.split(/[\\/]/).pop()?.replace(/^截图-[0-9a-f-]+\.png$/, '剪贴板截图')}
-        </span>)}
+        {attachments?.map(file => <FileButton key={file} file={file} preview={preview}/>)}
       </div>}
     </div>
   </div>;
@@ -188,7 +187,7 @@ interface ReplyProps {
   model: WorkbenchState;
 }
 
-function ReplyContent({ message, session, model, children }: React.PropsWithChildren<ReplyProps>) {
+function ReplyContent({ message, session, model, children, onFile }: React.PropsWithChildren<ReplyProps & {onFile?:(file:string)=>void}>) {
   const [tableCount, setTableCount] = useState(0);
   const { content, runStatus } = message;
   const ready = model.desktopAvailable && (runStatus === 'completed' || runStatus === 'answered') &&
@@ -200,7 +199,7 @@ function ReplyContent({ message, session, model, children }: React.PropsWithChil
   } : undefined;
 
   return <>
-    {message.content && <SourceNavigation sessionId={session.id} message={message} model={model}
+    {message.content && <SourceNavigation onFile={onFile} sessionId={session.id} message={message} model={model}
       tableExport={tableExport} onOpenPreview={(item) => {
         model.setActiveArtifact({ sessionId: session.id, item });
         model.setInspectorTab('artifacts');
@@ -390,12 +389,13 @@ export default function ConversationTab({ model, jump, onJumpHandled }: {
     isRecordingVoice, latestTurn, pastedImages, pastingImages, pendingTurn, presence, promptInput, replayingSkill,
     queuedTurnCount, researchPlan, researchSelection, restorePrompt, runningElsewhere, saveBanner, scheduledTurn, selectedSkill,
     setCommandIndex, setCommandsDismissed, setCurrentSessionId,
-    setPastingImages, setResearchPlan, setResearchSelection, setSettings,
+    setResearchPlan, setResearchSelection, setSettings,
     setShowInspector, settings, showInspector, steerCurrentTurn, stopTurnId, stopTurn,
     toggleVoiceInput, toolbarNavigation,
     turnRunning, updateDraft, useSession,
   } = model;
   const terminal = useTerminalComposer(model);
+  const files = useChatFiles(model);
   const commandOptions = terminal.notice ? [] : availableCommands;
   const scroller = useRef<HTMLDivElement>(null);
   const followTail = useRef(true);
@@ -644,6 +644,7 @@ export default function ConversationTab({ model, jump, onJumpHandled }: {
 
   return (
     <TerminalComposer.Provider value={terminal.capture}>
+      {files.elements}
       <header className="wb-topbar conversation-header">
         <div className="topbar-start">
           {toolbarNavigation}
@@ -737,15 +738,6 @@ export default function ConversationTab({ model, jump, onJumpHandled }: {
           followTail.current = nearTail;
           setAwayFromTail(!nearTail);
         }}
-        onDragOver={(e) => e.preventDefault()}
-        onDrop={(e) => {
-          e.preventDefault();
-          if (!desktopAvailable) return;
-          const dropped = Array.from(e.dataTransfer.files)
-            .map((f) => window.pilotAPI.getFilePath(f))
-            .filter(Boolean);
-          if (dropped.length) updateDraft((current) => ({ attachments: [...current.attachments, ...dropped] }));
-        }}
       >
         {currentSession?.rollingSummary && (
           <details key={currentSession.id} className="context-summary">
@@ -762,27 +754,6 @@ export default function ConversationTab({ model, jump, onJumpHandled }: {
           ) :
           <div className="empty-hero">
             <h2>今天想处理什么？</h2>
-            <div className="starter-grid">
-              {([
-                ['tasks', '👁️ 看我当前屏幕直接干活', '帮我看看我当前屏幕上的内容，'],
-                ['folder', '🧾 /发票汇总 批量入账', '/发票汇总 ~/Downloads'],
-                ['globe', '🗂️ /文件归类 一键整理', '/文件归类 ~/Downloads'],
-                ['compose', '📝 /日报 一键总结产出', '/日报 '],
-                ['tasks', '💻 写脚本算数据画图', '请用脚本把销售额 [120, 180, 260] 算下总和并画一张 SVG 柱状图'],
-                ['globe', '🔍 联网搜索并整理', '/search 今天值得关注的 AI 与科技新闻']
-              ] as const).map(([icon, label, hint]) => (
-                <button key={label} type="button" className="starter-card" onClick={() => {
-                  updateDraft({ prompt: hint });
-                  composerInput.current?.focus();
-                }}>
-                  <WorkbenchIcon name={icon} />
-                  <span>{label}</span>
-                </button>
-              ))}
-            </div>
-            <p className="settings-hint" style={{ marginTop: 12, textAlign: 'center', fontSize: 12 }}>
-              💡 随时按 <code>Option+Space</code> 呼出全局悬浮指令条 · 在「个人中枢」存入开票抬头/地址资料卡即可自动填表 · 输入 <code>/</code> 呼出全部工作流
-            </p>
           </div>
         )}
         {currentSession?.messages.map((msg, index, history) => (
@@ -790,7 +761,7 @@ export default function ConversationTab({ model, jump, onJumpHandled }: {
             messageId={msg.id} pinned={find.messageId === msg.id || find.returnMessageId === msg.id || anchorId === msg.id || taskFocus?.messageId === msg.id}
             estimate={Math.min(320, 42 + Math.round(msg.content.length / 80) * 19)}>
             {() => msg.role === 'user' ? <>
-              <ChatPrompt {...msg} content={visiblePrompt(msg)} notify={flashBanner}
+              <ChatPrompt preview={files.history} {...msg} content={visiblePrompt(msg)} notify={flashBanner}
                 onEdit={desktopAvailable && editableMessage(msg) ? () => void model.branchConversation(msg, 'edit') : undefined} />
               {!msg.inherited && msg.sourceQuotes?.length ? <SourceQuotes quotes={msg.sourceQuotes} session={currentSession} onLocate={find.locateQuote} /> : null}
               <BranchLinks model={model} messageId={msg.id} />
@@ -863,7 +834,7 @@ export default function ConversationTab({ model, jump, onJumpHandled }: {
                     </div>
                   </details>
                 )}
-                <ReplyContent message={msg} session={currentSession} model={model}>
+                <ReplyContent onFile={desktopAvailable ? files.history : undefined} message={msg} session={currentSession} model={model}>
                 {desktopAvailable && !msg.inherited && (() => {
                   const patchCandidate = extractPatchBlockFromMessage(msg);
                   if (!patchCandidate) return null;
@@ -929,7 +900,7 @@ export default function ConversationTab({ model, jump, onJumpHandled }: {
                   </div>
                 )}
                 {desktopAvailable && msg.artifacts?.filter((file) => /(?:^|[\\/])(?:Intovo|PetPilot)-[a-f0-9-]{12}\.png$/.test(file))
-                  .map((file) => <GeneratedImage key={file} sessionId={currentSession.id} file={file} />)}
+                  .map((file) => <button key={file} className="chat-image-open" type="button" aria-label="放大生成的图片" onClick={() => files.history(file)}><GeneratedImage sessionId={currentSession.id} file={file} /></button>)}
                 {desktopAvailable && msg.artifacts?.filter((file) => /\.(?:svg|csv|tsv)$/i.test(file) || /\.petpilot-app\.html$/i.test(file))
                   .slice(0, 3)
                   .map((file) => (
@@ -987,13 +958,13 @@ export default function ConversationTab({ model, jump, onJumpHandled }: {
                     onEdit={editSlide} />)}
                 {desktopAvailable && Boolean(msg.artifacts?.length) && (
                   <div className="chat-artifact-links" aria-label="交付文件">
-                    {msg.artifacts?.map((file) => <React.Fragment key={file}><button type="button" className="btn btn-ghost"
+                    {msg.artifacts?.map((file) => <React.Fragment key={file}><FileButton file={file} preview={files.history}/><button type="button" className="icon-button" title="在文件夹中显示" aria-label={'在文件夹中显示 ' + file.split(/[\\/]/).pop()}
                       onClick={async (event) => {
                         if (event.detail > 0 && hasTextSelection(event.currentTarget)) return;
                         const found = await window.pilotAPI.revealArtifact({ sessionId: currentSessionId, file });
                         if (!found) flashBanner('这个文件已移动或不存在。');
                       }}>
-                      <WorkbenchIcon name="folder" />{file.split(/[\\/]/).pop()}
+                      <WorkbenchIcon name="folder" />
                     </button>{/\.(pptx|docx|xlsx)$/i.test(file) && <button type="button" className="btn btn-ghost" onClick={async () => {
                       flashBanner('正在复核 Office 文件。');
                       try {
@@ -1070,7 +1041,7 @@ export default function ConversationTab({ model, jump, onJumpHandled }: {
             )}
           </WindowedMessage>
         ))}
-        {pendingTurn && !(submitPending && queuedTurnCount > 0) && <div className="msg-block"><ChatPrompt notify={flashBanner} content={pendingTurn.prompt} attachments={pendingTurn.attachments} /></div>}
+        {pendingTurn && !(submitPending && queuedTurnCount > 0) && <div className="msg-block"><ChatPrompt preview={files.preview} notify={flashBanner} content={pendingTurn.prompt} attachments={pendingTurn.attachments} /></div>}
         {(pendingTurn || (scheduledTurn && latestTurn?.runStatus !== 'running')) && <div className="msg-block">
           <ResponseStatus text={submitPending ? '正在提交…' : '正在准备回复…'} />
         </div>}
@@ -1179,8 +1150,7 @@ export default function ConversationTab({ model, jump, onJumpHandled }: {
             <div className="attach-pills composer-attachments">
               {pastedImages.map((image) => (
                 <span key={image.path} className="attach-pill attachment-preview">
-                  <img src={image.preview} alt="" />
-                  {image.label}
+                  <FileButton file={image.path} preview={files.preview} image={image.preview} label={image.label}/>
                   <button
                     type="button"
                     aria-label="移除剪贴板截图"
@@ -1194,7 +1164,7 @@ export default function ConversationTab({ model, jump, onJumpHandled }: {
               ))}
               {attachments.map((file, index) => (
                 <span key={file + index} className="attach-pill attachment-preview">
-                  {file.split(/[\\/]/).pop()}
+                  <FileButton file={file} preview={files.preview}/>
                   <button
                     type="button"
                     aria-label="移除附件"
@@ -1227,34 +1197,16 @@ export default function ConversationTab({ model, jump, onJumpHandled }: {
             ref={composerInput}
             className="composer-textarea"
             placeholder={steerCurrentTurn ? (latestTurn?.steeringHint || '补充当前任务，按 Enter 发送，或选择排队留到下一轮…') :
-              selectedSkill ? '输入要交给该技能的任务…' : '提问、交代任务，输入 / 查看命令，或 @ 引用文件 / diff / skill…'}
+              selectedSkill ? '输入要交给该技能的任务…' : '输入消息，按 / 查看命令'}
             aria-autocomplete="list"
             aria-controls={commandOptions.length ? 'composer-commands' : mentions.listId}
             aria-activedescendant={commandOptions.length ? `composer-command-${Math.min(commandIndex, commandOptions.length - 1)}` : mentions.activeId}
             aria-label="任务输入"
-            onPaste={async (event) => {
-              const files = clipboardImageFiles(event.clipboardData);
-              if (!files.length) return;
+            onPaste={event => {
+              const incoming = Array.from(event.clipboardData.files);
+              if (!incoming.length) return;
               event.preventDefault();
-              if (!desktopAvailable) return;
-              if (pastingImages) return;
-              const slots = 4 - pastedImages.length;
-              if (slots < 1) {
-                updateDraft({ error: '每次最多粘贴 4 张截图。' });
-                return;
-              }
-              setPastingImages(true);
-              updateDraft({ error: files.length > slots ? '每次最多粘贴 4 张截图。' : '' });
-              try {
-                for (const file of files.slice(0, slots)) {
-                  const image = await storePastedImage(file);
-                  updateDraft((current) => ({ images: [...current.images, image] }));
-                }
-              } catch (error) {
-                updateDraft({ error: (error as Error).message });
-              } finally {
-                setPastingImages(false);
-              }
+              void files.attach(incoming);
             }}
             onSelect={e => mentions.sync(e.currentTarget)}
             onBlur={mentions.dismiss}
@@ -1293,73 +1245,23 @@ export default function ConversationTab({ model, jump, onJumpHandled }: {
           )}
           <div className="composer-bar">
             <div className="composer-left">
-              <select
-                className="mode-select"
-                aria-label="回复模式"
-                value={execMode}
-                onChange={(e) => updateDraft({ mode: e.target.value as ExecutionMode })}
-              >
-                <option value="auto">自动</option>
-                <option value="chat">纯对话</option>
-                <option value="plan">🧭 只读规划 (Plan)</option>
-                <option value="safe_code">代码与受控浏览器</option>
-                <option value="background">后台文件任务</option>
-                <option value="deep_research">深度研究</option>
-              </select>
-              <select
-                className="mode-select"
-                aria-label="权限模式 (Claude Code 4 档)"
-                title="一键切换 Claude Code 4 级权限模式（同步映射到沙箱档位与审批策略）"
-                disabled={!desktopAvailable}
-                value={
-                  settings?.ai?.sandboxMode === 'read-only'
-                    ? 'plan'
-                    : settings?.ai?.sandboxMode === 'danger-full-access' && settings?.ai?.approvalPolicy === 'never'
-                      ? 'bypassPermissions'
-                      : settings?.ai?.approvalPolicy === 'on-request' && settings?.ai?.requireApprovalForSensitive === false
-                        ? 'acceptEdits'
-                        : 'default'
-                }
-                onChange={async (event) => {
-                  const nextMode = event.target.value;
-                  try {
-                    const mapped = await window.pilotAPI?.mapPermissionMode?.({ mode: nextMode });
-                    if (mapped?.ok && mapped.profile && settings) {
-                      const p = mapped.profile;
-                      const updated = {
-                        ...settings,
-                        ai: {
-                          ...settings.ai,
-                          sandboxMode: p.sandboxMode,
-                          approvalPolicy: p.approvalPolicy,
-                          requireApprovalForSensitive: p.mode === 'default' || p.mode === 'plan'
-                        }
-                      };
-                      await window.pilotAPI?.saveSettings?.(updated);
-                      if (p.planOnly) updateDraft({ mode: 'plan' });
-                      else if (execMode === 'plan') updateDraft({ mode: 'auto' });
-                      flashBanner(`🛡️ 已切换权限模式：${p.label}`);
-                    }
-                  } catch (error) {
-                    flashBanner((error as Error).message);
-                  }
-                }}
-              >
-                <option value="default">🛡️ Default（标准）</option>
-                <option value="acceptEdits">✏️ AcceptEdits（自动改码）</option>
-                <option value="plan">🧭 Plan（只读）</option>
-                <option value="bypassPermissions">⚡ Bypass（免审批）</option>
-              </select>
-              <button
-                type="button"
-                className={`btn btn-ghost mic-btn ${isRecordingVoice ? 'recording' : ''}`}
-                disabled={!desktopAvailable}
-                onClick={toggleVoiceInput}
-                title="语音输入指令"
-              >
-                <WorkbenchIcon name="mic" />
-                <span>{isRecordingVoice ? '聆听中…' : '语音'}</span>
-              </button>
+              <ComposerMenu model={model} openFiles={files.open} sync={mentions.sync}/>
+              <label className="mode-switch">
+                <select
+                  className="mode-select"
+                  aria-label="回复模式"
+                  value={execMode}
+                  onChange={e => updateDraft({ mode: e.target.value as ExecutionMode })}
+                >
+                  <option value="auto">自动</option>
+                  <option value="chat">纯对话</option>
+                  <option value="plan">计划模式</option>
+                  <option value="safe_code">代码与浏览器</option>
+                  <option value="background">后台文件任务</option>
+                  <option value="deep_research">深度研究</option>
+                </select>
+                <WorkbenchIcon name="down"/>
+              </label>
             </div>
             <div className="composer-actions">
               {model.hasCurrentDraft && !submitPending && !steeringPending && !model.checkingDraft && (
@@ -1372,10 +1274,14 @@ export default function ConversationTab({ model, jump, onJumpHandled }: {
                       model.clearCurrentDraft();
                     }
                   }}>
-                  <span>{model.draftStorage === 'memory' ? '仅本次保留' : '草稿'}</span>
-                  <WorkbenchIcon name="close" />
+                  <WorkbenchIcon name="trash" />
                 </button>
               )}
+              <button type="button" className={`mic-btn ${isRecordingVoice ? 'recording' : ''}`}
+                disabled={!desktopAvailable} onClick={toggleVoiceInput} aria-pressed={isRecordingVoice}
+                aria-label={isRecordingVoice ? '结束语音输入' : '语音输入'} title={isRecordingVoice ? '结束语音输入' : '语音输入'}>
+                <WorkbenchIcon name="mic" />
+              </button>
               {stopTurn && stopTurnId && !settlingReply && (
                 <button
                   type="button"
@@ -1412,7 +1318,7 @@ export default function ConversationTab({ model, jump, onJumpHandled }: {
               )}
               <button
                 type="button"
-                className="btn btn-primary"
+                className={'btn btn-primary composer-send' + (!steeringPending && !submitPending && !model.checkingDraft && !model.matchingSteering && !model.retryingPrompt && !steerCurrentTurn && !queueNext ? ' send-round' : '')}
                 disabled={submitDisabled}
                 aria-keyshortcuts={commandOptions.length ? undefined : 'Enter'}
                 title={model.matchingSteering ? '只查原任务，不会重发' : steerCurrentTurn ? '补充当前任务，下一步处理' : queueNext ? '按排队顺序处理这条消息' : undefined}
@@ -1423,7 +1329,7 @@ export default function ConversationTab({ model, jump, onJumpHandled }: {
               >
                 <span>{steeringPending ? '补充中…' : submitPending ? '正在提交…' :
                   model.checkingDraft ? '正在核对…' : model.matchingSteering ? '核对补充' : model.retryingPrompt ? '核对并重试' : steerCurrentTurn ? '补充当前任务' : queueNext ? '排队' : '发送'}</span>
-                <WorkbenchIcon name="send" />
+                <WorkbenchIcon name="arrowUp" />
               </button>
             </div>
           </div>
@@ -1440,8 +1346,16 @@ export default function ConversationTab({ model, jump, onJumpHandled }: {
             )}
           </div>
         )}
+        <div className="composer-footer">
+          <PermissionSwitch model={model} />
         {currentSession && currentSession.messages.length > 0 && (
-          <div className="conversation-usage">
+          <details className="conversation-usage">
+            <summary aria-label="查看用量和对话操作">
+              <WorkbenchIcon name="activity"/>
+              {latestTurn?.runStatus === 'running' ? <ElapsedTime startedAt={latestTurn.createdAt} /> :
+                latestTurn?.usage ? latestTurn.usage.totalTokens.toLocaleString() + ' Token' : '对话操作'}
+              <WorkbenchIcon name="down"/>
+            </summary>
             <div className="usage-numbers" aria-label="Token 用量">
               {latestTurn?.bundledInference && <span>本地推理</span>}
               {latestTurn?.usage && (
@@ -1522,7 +1436,7 @@ export default function ConversationTab({ model, jump, onJumpHandled }: {
                   void exportSessionHtml().catch((error) => updateDraft({ error: (error as Error).message }));
                 }}
               >
-                📄 导出 HTML 回放
+                导出 HTML 回放
               </button>
               <button
                 type="button"
@@ -1537,8 +1451,9 @@ export default function ConversationTab({ model, jump, onJumpHandled }: {
                 {compacting ? '正在压缩…' : '压缩上下文'}
               </button>
             </div>
-          </div>
+          </details>
         )}
+        </div>
       </div>
       <HunkApprovalModal
         open={Boolean(reviewPatchText) && (reviewApprovalId ? reviewApprovalId === approval?.id : reviewOrigin?.sessionId === currentSessionId)}

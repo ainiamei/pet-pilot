@@ -49,19 +49,20 @@ async function resolvePublicRoute(target: URL, signal: AbortSignal) {
 }
 
 /** Pin the connection to a checked public address. Redirects are checked independently. */
-async function readPublic(input: string, outerSignal: AbortSignal, limit = 800_000) {
+async function readPublic(input: string, outerSignal: AbortSignal, limit = 800_000, direct = false) {
   const signal = AbortSignal.any([outerSignal, AbortSignal.timeout(11000)]);
   let url = input;
   for (let redirects = 0; redirects <= 4; redirects++) {
     const canonical = canonicalResearchUrl(url);
     if (!canonical) throw new Error('该来源的链接协议或端口不受支持。');
-    const target = new URL(canonical);
+    const target = new URL(direct ? url : canonical);
+    target.hash = '';
     const pinned = await resolvePublicRoute(target, signal);
-    const result = await new Promise<{ body?: string; redirect?: string }>((resolve, reject) => {
+    const result = await new Promise<{ body?: Buffer; type?:string; redirect?: string; truncated?:boolean }>((resolve, reject) => {
       const api = target.protocol === 'https:' ? https : http;
       const request = api.get(target, {
         signal, family: pinned.family, headers: {
-          'User-Agent': userAgent, Accept: 'text/html,application/xhtml+xml,application/rss+xml,application/xml,text/plain;q=0.9'
+          'User-Agent': userAgent, Accept: direct ? 'text/html,text/plain,application/json,application/pdf,*/*;q=0.2' : 'text/html,application/xhtml+xml,application/rss+xml,application/xml,text/plain;q=0.9'
         },
         lookup: (_hostname, _options, callback) => callback(null, pinned.address, pinned.family)
       }, (response) => {
@@ -72,10 +73,12 @@ async function readPublic(input: string, outerSignal: AbortSignal, limit = 800_0
           resolve({ redirect: response.headers.location });
           return;
         }
+        const type = response.headers['content-type'] ?? '';
         if (status < 200 || status >= 300 ||
-            !/^(text\/|application\/(?:rss\+xml|xml|xhtml\+xml|json))/i.test(response.headers['content-type'] ?? '')) {
+            !/^(text\/|application\/(?:rss\+xml|xml|xhtml\+xml|json|[\w.-]+\+json)\b)/i.test(type) &&
+            !(direct && /^application\/pdf\b/i.test(type))) {
           response.destroy();
-          reject(new Error('来源不可读取或正文格式不受支持。'));
+          reject(new Error([401, 403].includes(status) ? '该链接需要登录或访问授权。' : '来源不可读取或正文格式不受支持。'));
           return;
         }
         const chunks: Buffer[] = [];
@@ -84,17 +87,27 @@ async function readPublic(input: string, outerSignal: AbortSignal, limit = 800_0
           const remaining = limit - bytes;
           if (remaining > 0) chunks.push(chunk.subarray(0, remaining));
           bytes += chunk.length;
-          if (bytes >= limit) {
-            resolve({ body: Buffer.concat(chunks).toString('utf8') });
+          if (bytes > limit) {
+            resolve({ body: Buffer.concat(chunks), type, truncated: true });
             response.destroy();
           }
         });
-        response.once('end', () => resolve({ body: Buffer.concat(chunks).toString('utf8') }));
+        response.once('end', () => resolve({ body: Buffer.concat(chunks), type }));
       });
       request.once('error', reject);
     });
-    if (result.body !== undefined) return { url: canonical, body: result.body };
-    url = new URL(result.redirect ?? '', canonical).href;
+    if (result.body !== undefined) {
+      const type = result.type ?? '';
+      const pdf = /^application\/pdf\b/i.test(type) ? result.body : undefined;
+      const charset = /charset=["']?([\w-]+)/i.exec(type)?.[1] || 'utf-8';
+      let body = '';
+      if (!pdf) {
+        try { body = new TextDecoder(charset).decode(result.body); }
+        catch { body = result.body.toString('utf8'); }
+      }
+      return { url: target.href, body, pdf, type, truncated: Boolean(result.truncated) };
+    }
+    url = new URL(result.redirect ?? '', target).href;
   }
   throw new Error('研究来源重定向过多。');
 }
@@ -112,6 +125,17 @@ function decode(value: string): string {
 function cleanHtml(body: string) {
   return decode(body.replace(/<!--[\s\S]*?-->/g, '').replace(/<(script|style|nav|footer|noscript)\b[^>]*>[\s\S]*?<\/\1>/gi, '')
     .replace(/<\/?[^>]+>/g, ' ')).replace(/\s+/g, ' ').trim();
+}
+
+export async function readLinkedPage(url: string, signal: AbortSignal) {
+  const page = await readPublic(url, signal, 6 * 1024 * 1024, true);
+  if (page.pdf && page.truncated) throw Error('PDF 超过 6 MB，请下载后添加为附件。');
+  const html = /html|xml/i.test(page.type);
+  const article = html && page.body.match(/<(main|article)\b[^>]*>([\s\S]*?)<\/\1>/i)?.[2];
+  if (html && !article && /<input\b[^>]{0,512}\btype\s*=\s*["']?password/i.test(page.body))
+    throw Error('该链接需要登录或访问授权。');
+  const text = html ? cleanHtml(article || page.body) : page.body.trim();
+  return { text, url: page.url, pdf: page.pdf, truncated: page.truncated };
 }
 
 export async function searchResearchWeb(query: string, signal: AbortSignal): Promise<string[]> {

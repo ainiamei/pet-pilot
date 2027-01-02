@@ -21,7 +21,7 @@ export function copyDestination(
   session: AgentSession,
   filename: string | undefined,
   title: string,
-  extension: '.dwg' | '.docx' | '.xlsx'
+  extension: '.dwg' | '.docx' | '.xlsx' | '.pptx'
 ) {
   const cwd = session.currentCwd || session.workspaceDir;
   assertTaskPath(session.workspaceDir, cwd);

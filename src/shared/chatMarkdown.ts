@@ -1,3 +1,4 @@
+import { deliveryLinks, type DeliveryLink } from './deliveryLinks';
 import { marked } from 'marked';
 import { markdownBody } from './markdownBody';
 import type { SourceReference } from './sourceReference';
@@ -21,7 +22,12 @@ function escapeText(text: string) {
     .replaceAll('"', '&quot;');
 }
 
-function createRenderer(references: readonly SourceReference[], tableAction: (hasRows: boolean) => string) {
+function createRenderer(
+  references: readonly SourceReference[],
+  tableAction: (hasRows: boolean) => string,
+  files: readonly string[] | undefined,
+  links: DeliveryLink[]
+) {
   const sources = new Map(references.filter((ref) => !ref.logId).map((ref) => [ref.target, ref]));
   function button(ref: SourceReference, label: string) {
     const title = escapeText(ref.path + ':' + ref.line + (ref.endLine > ref.line ? '-' + ref.endLine : ''));
@@ -43,9 +49,43 @@ function createRenderer(references: readonly SourceReference[], tableAction: (ha
     </div>`;
   };
   let inLink = false;
+  const lookup = files && deliveryLinks(files);
+  function fileButton(link: DeliveryLink, label: string) {
+    const index = links.push(link) - 1;
+    const action = link.action === 'preview' ? '预览' : '在文件夹中显示';
+    return (
+      '<a href="#delivery" class="delivery-link" data-delivery="' +
+      index +
+      '" title="' +
+      action +
+      ' ' +
+      escapeText(link.path) +
+      '">' +
+      label +
+      '</a>'
+    );
+  }
+  const defaultText = customRenderer.text;
+  customRenderer.text = function (token) {
+    if (!lookup || inLink || ('tokens' in token && token.tokens) || ('escaped' in token && token.escaped))
+      return defaultText.call(this, token);
+    let at = 0,
+      html = '';
+    for (const match of token.text.matchAll(lookup.pattern)) {
+      const link = lookup.match(match[0]);
+      if (!link) continue;
+      html +=
+        defaultText.call(this, { ...token, text: token.text.slice(at, match.index) }) +
+        fileButton(link, escapeText(match[0]));
+      at = match.index + match[0].length;
+    }
+    return html + defaultText.call(this, { ...token, text: token.text.slice(at) });
+  };
   const defaultCodeSpan = customRenderer.codespan;
   customRenderer.codespan = function (token) {
     const ref = !inLink && sources.get(token.text);
+    const link = !inLink && !ref && lookup?.match(token.text);
+    if (link) return fileButton(link, escapeText(token.text));
     return ref ? button(ref, escapeText(token.text)) : defaultCodeSpan.call(this, token);
   };
   // Local image previews use the separate, validated artifact flow.
@@ -62,6 +102,8 @@ function createRenderer(references: readonly SourceReference[], tableAction: (ha
     try {
       const ref = sources.get(token.href);
       if (ref) return button(ref, this.parser.parseInline(token.tokens) || escapeText(ref.path));
+      const link = lookup?.match(token.href, true);
+      if (link) return fileButton(link, this.parser.parseInline(token.tokens) || escapeText(link.path));
       if (!/^(https?:\/\/|#)/i.test(token.href)) return this.parser.parseInline(token.tokens);
       return defaultLinkRenderer.call(this, token);
     } finally {
@@ -97,7 +139,8 @@ function createRenderer(references: readonly SourceReference[], tableAction: (ha
 export function parseStreamingMarkdown(
   raw: string,
   references: readonly SourceReference[] = [],
-  enableExcel = false
+  enableExcel = false,
+  files?: readonly string[]
 ) {
   const { body, thinkText } = markdownBody(raw || '');
 
@@ -111,11 +154,12 @@ export function parseStreamingMarkdown(
     if (!enableExcel || !hasRows) return '';
     return `<button type="button" class="save-table-btn" data-table-index="${index}" aria-label="保存 Excel（第 ${index + 1} 张表）" title="仅将这张表保存为 Excel 工作簿">保存 Excel</button>`;
   }
+  const links: DeliveryLink[] = [];
   const html = marked.parse(body, {
     async: false,
     gfm: true,
     breaks: true,
-    renderer: createRenderer(references, tableAction)
+    renderer: createRenderer(references, tableAction, files, links)
   });
-  return { thinkText, html, tableCount, hasEmptyTable };
+  return { thinkText, html, tableCount, hasEmptyTable, links };
 }
