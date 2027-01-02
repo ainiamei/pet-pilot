@@ -35,8 +35,10 @@ function prepareMac(folder, testing) {
     execFileSync('/usr/bin/plutil', ['-replace', key, '-string', value, plist]);
   if (testing) execFileSync('/usr/bin/plutil', ['-replace', 'LSUIElement', '-bool', 'true', plist]);
   const identity = testing ? '-' : process.env.PETPILOT_CODESIGN_IDENTITY || '-';
-  execFileSync('/usr/bin/codesign', ['--force', '--sign', identity, '--timestamp=none', bundle], {
-    stdio: 'pipe'
+  // A clean runtime archive can carry partial ad-hoc signatures on its
+  // embedded frameworks. Re-seal this private copy, including nested code.
+  execFileSync('/usr/bin/codesign', ['--force', '--deep', '--sign', identity, '--timestamp=none', bundle], {
+    encoding: 'utf8'
   });
   execFileSync('/usr/bin/codesign', ['--verify', '--deep', '--strict', bundle]);
 }
