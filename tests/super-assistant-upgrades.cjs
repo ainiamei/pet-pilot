@@ -8241,6 +8241,46 @@ rl.on('line', (l) => {
     assert.equal(tc.hasDwgConverter, true);
     console.log('PASS 136. Windows Per-Monitor DPI V2 driver and Office/PDF/DWG parity helpers verified');
   }
+
+  // 137. M3: Windows Lite NSIS packager dry-run & cross-platform signing/notarization/HTTPS preflight
+  {
+    const { execFileSync } = require('node:child_process');
+    const winDry = JSON.parse(
+      execFileSync(
+        process.execPath,
+        [path.join(root, 'build', 'pack-win-lite.cjs'), '--dry-run'],
+        { env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' }, encoding: 'utf-8' }
+      )
+    );
+    assert.equal(winDry.ok, true);
+    assert.match(winDry.artifactFilename, /^Intovo-Setup-.*-win-x64-Lite\.exe$/);
+    assert.match(winDry.latestYmlPreview, /path: Intovo-Setup-/);
+
+    const { evaluateReleasePreflight } = require(path.join(root, 'build', 'release-signing-preflight.cjs'));
+    const emptyReport = await evaluateReleasePreflight({ env: {}, hasLocalMacCert: false });
+    assert.equal(emptyReport.allReady, false);
+    assert.ok(emptyReport.macOS.missing.length >= 2);
+    assert.ok(emptyReport.windows.missing.length >= 1);
+
+    const fullReport = await evaluateReleasePreflight({
+      env: {
+        CSC_LINK: '/tmp/cert.p12',
+        APPLE_ID: 'dev@example.com',
+        APPLE_APP_SPECIFIC_PASSWORD: 'xxxx-xxxx-xxxx-xxxx',
+        APPLE_TEAM_ID: 'TEAM123456',
+        WIN_CSC_LINK: '/tmp/win.pfx',
+        WIN_CSC_KEY_PASSWORD: 'secret',
+        ECS_HOST: '106.14.137.99'
+      },
+      domain: 'dl.intovo.example.com',
+      mockResolvedIps: ['106.14.137.99']
+    });
+    assert.equal(fullReport.allReady, true);
+    assert.equal(fullReport.macOS.ready, true);
+    assert.equal(fullReport.windows.ready, true);
+    assert.equal(fullReport.https.ready, true);
+    console.log('PASS 137. Windows Lite NSIS packager dry-run and dual-platform signing/HTTPS preflight verified');
+  }
 }
 
 app.whenReady().then(async () => {
