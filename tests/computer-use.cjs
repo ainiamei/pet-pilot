@@ -140,6 +140,37 @@ const file = (name) => ({ type: 'file_output', path: name });
 const write = (name, content) => [['write_file', { path: name, content }]];
 const status = (session) => session.messages.at(-1).runStatus;
 
+test('1. local lookup keeps the source window for one answer and expands on failure or a further step', async ({ browser }) => {
+  const name = 'windowed-source.txt';
+  fs.writeFileSync(path.join(scratch, name), 'A-471\nB-582');
+  for (const profile of ['local', 'failed', 'remote']) {
+    const seen = [];
+    const mock = orchestrate(browser, [
+      (messages, tools) => {
+        seen.push({ prompt: messages[0].content, tools });
+        return [['read_file', { path: profile === 'failed' ? [name] : name, endLine: 1 }]];
+      },
+      (messages, tools) => {
+        seen.push({ prompt: messages[0].content, tools });
+        return [['read_file', { path: name, startLine: 2 }]];
+      },
+      (messages, tools) => {
+        seen.push({ prompt: messages[0].content, tools });
+        assert.match(messages.at(-1).content, /B-582/);
+        return 'B-582';
+      }
+    ]);
+    mock.orchestrator.modelRouter.usesBundledText = () => profile !== 'remote';
+    const answer = (await mock.run('auto', '本地文件 ' + name + ' 第二行的编号是多少？')).messages.at(-1);
+    assert.equal(answer.runStatus, 'answered', answer.content);
+    assert.equal(seen.length, 3);
+    assert.ok(seen[0].tools.some((tool) => tool.function.name === 'read_file'));
+    if (profile === 'local') assert.deepEqual(seen[1], seen[0]);
+    else assert.ok(seen[1].tools.length > seen[0].tools.length, profile);
+    assert.ok(seen[2].tools.length > seen[0].tools.length);
+  }
+});
+
 test('1. a request grounded in indexed material rereads the original question after a premature answer', async ({ browser }) => {
   const expected = '在本地知识库里查一下，出差住宿超标需要谁确认？';
   let lookups = 0;

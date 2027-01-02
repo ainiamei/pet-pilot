@@ -17,6 +17,8 @@ const concept = /^(?:(?:请|帮我)\s*)?(?:为什么|如何|怎么|什么是|解
 const illustrative = /(?:举个例子|假设|示例|仅解释|只解释|不用执行|不要执行|不使用任何工具)|\b(?:hypothetically|example only|do not execute|no tools)\b/iu;
 const takesAction = /(?:帮我|请|然后|接着|并|再)?\s*(?:提交|上传|删除|发送|发布|写入|另存|导出|安装|下单|付款|新建|新增|修改|填入|填写)|\b(?:submit|upload|delete|send|publish|write|export|install|create|edit|purchase)\b/iu;
 const requirementWords = /(?:请|帮我|给我|从|在|根据|用|查|搜索|读取|查看|列出|告诉我|看看|看一下)|\b(?:please|from|using|in my|look up|check|read|list|find|search)\b/iu;
+// A question about a named document can require a lookup without an imperative.
+const namedFileQuestion = /[^\s.]\.(?:pdf|docx?|xlsx?|pptx?|csv|tsv|txt|md|json)(?=\s|[”」"'》中的里]).{0,120}(?:是(?:多少|什么|哪|几)|有(?:多少|几|哪些)|写了什么|什么时候)/iu;
 
 type IntentSource = { source: string; tools: readonly string[] };
 export interface TaskIntent { sources: IntentSource[]; requiresRead: boolean }
@@ -27,10 +29,13 @@ export function inferTaskIntent(prompt: string, hasAttachments = false): TaskInt
   // A request to explain what a tool does has no grounded lookup unless a separate clause asks for one.
   const clauses = text.split(/[，,。！？；;\n]+/u).filter((clause) => !concept.test(clause.trim()));
   const applicable = clauses.filter((clause) => !/^(?:请)?(?:不用|不要|无需|禁止|别|不必)|^(?:please )?(?:do not|don't|without|no need to)\b/iu.test(clause.trim()));
-  const sources = rules.filter((rule) => applicable.some((clause) => rule.match.test(clause)));
-  const requiresRead = applicable.some((clause) =>
+  const fileQuestion = applicable.some((clause) => !clause.includes('://') && namedFileQuestion.test(clause));
+  const sources = rules.filter((rule) => (fileQuestion && rule.source === '本地文件') ||
+    applicable.some((clause) => rule.match.test(clause)));
+  const requested = fileQuestion || applicable.some((clause) =>
     rules.some((rule) => rule.match.test(clause)) && ((read.test(clause) && requirementWords.test(clause)) ||
-    /^(?:今天|明天|本周|下周)(?:我(?:的)?)?(?:日程|会议|安排)|^我的(?:收件箱|日历)(?:里|中)?|^(?:最新|实时)(?:的)?(?:新闻|股价|公告)/u.test(clause.trim()))) && !takesAction.test(text) &&
+    /^(?:今天|明天|本周|下周)(?:我(?:的)?)?(?:日程|会议|安排)|^我的(?:收件箱|日历)(?:里|中)?|^(?:最新|实时)(?:的)?(?:新闻|股价|公告)/u.test(clause.trim())));
+  const requiresRead = requested && !takesAction.test(text) &&
     // Attachments already read and supplied to the model are not a separate tool requirement.
     sources.some(({ source }) => source !== '本地文件' || !hasAttachments);
   return { sources, requiresRead };

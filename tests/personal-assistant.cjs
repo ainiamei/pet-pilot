@@ -1070,6 +1070,11 @@ function testFailureLearning() {
   const request = inferTaskIntent('在本地知识库查找交接记录。');
   const synonym = inferTaskIntent('请从知识库检索交接记录。');
   const different = inferTaskIntent('请读取本地文件 handover.txt。');
+  assert.equal(inferTaskIntent('交接记录.txt里的批次编号是多少？').requiresRead, true);
+  assert.equal(inferTaskIntent('合同.docx 的付款金额是多少？', true).requiresRead, false);
+  assert.equal(inferTaskIntent('举个例子，合同.docx 的付款金额是多少？').requiresRead, false);
+  assert.equal(inferTaskIntent('如何知道合同.docx 的付款金额是多少？').requiresRead, false);
+  assert.equal(inferTaskIntent('工单.txt 中有几项？然后发送结果。').requiresRead, false);
   const policy = new FailureLearning(file);
   const tool = 'knowledge_base_search';
   assert.equal(evaluateFailureStrategy(tool), true);
