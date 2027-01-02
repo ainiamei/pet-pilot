@@ -16,7 +16,6 @@ module.exports = async function afterPack(context) {
   const offlineBinaries = await offlineMacBinaries(offline, offline);
   const engines = offlineBinaries.filter((file) => ['llama-server', 'sd-cli'].includes(path.basename(file)));
   const engineEntitlements = path.resolve(__dirname, 'entitlements.offline.mac.plist');
-  const optimizer = path.join(bundle, 'Contents', 'Resources', 'harness2', 'IntovoHarness');
   const identity = context.packager.appInfo.id;
   const entitlements = path.resolve(__dirname, 'entitlements.mac.plist');
   await signAsync({
@@ -25,11 +24,11 @@ module.exports = async function afterPack(context) {
     identity: '-',
     identityValidation: false,
     preAutoEntitlements: false,
-    binaries: [driver, optimizer, ...offlineBinaries],
+    binaries: [driver, ...offlineBinaries],
     optionsForFile(file) {
       return {
         timestamp: 'none',
-        entitlements: engines.includes(file) || file === optimizer ? engineEntitlements
+        entitlements: engines.includes(file) ? engineEntitlements
           : file === driver || file === bundle || file.endsWith('.app') ? entitlements : undefined,
         additionalArguments: file === bundle || file === driver
           ? ['--identifier', file === bundle ? identity : identity + '.driver'] : []

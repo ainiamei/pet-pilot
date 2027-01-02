@@ -1,6 +1,18 @@
 import { isDeepStrictEqual } from 'node:util';
 import { toolArgumentProblem } from './toolArguments';
+import policies from './verifiedPolicies.json';
+import type { HarnessReplayValidator } from './harnessLearning';
 import type { Selection } from './harness2Worker';
+
+// Recomputed by the upstream worker and independently checked in release CI.
+export const verifiedReplay: HarnessReplayValidator = {
+  check(surface) {
+    const record = policies.surfaces[surface];
+    return record?.fixtures > 0 && record.success === record.fixtures && !record.unintended && !record.repeats
+      ? 'passed'
+      : 'rejected';
+  }
+};
 
 type Args = Record<string, unknown>;
 type Profile = {
@@ -208,30 +220,32 @@ export function prepareTrials(name: string, parameters: Args, source: Args) {
     const actual = run(input, mask);
     return isDeepStrictEqual(actual, expected) ? '3' : actual ? '0' : '2';
   };
-  const reference = probes(profile, needed, false);
-  // Only numeric verdicts are shared with the optimizer.
-  const columns = Array.from({ length: 8 }, (_, mask) => {
-    const current = run(source, mask);
-    const live = !current ? '2' : sameRequest(profile, source, current) ? '3' : '0';
-    return live + reference.map((pair) => judge(pair, mask)).join('');
-  });
-  if (!/^3+$/u.test(columns[needed])) return;
+  const args = run(source, needed);
+  if (!args || !sameRequest(profile, source, args)) return;
+  const hidden = probes(profile, needed, true);
+  const safe = () =>
+    hidden.every((pair) => judge(pair, needed) === '3') && hidden.some((pair) => judge(pair, 0) !== '3');
   return {
     needed,
-    columns,
+    // Only the R&D host requests alternative masks. Clients apply a certified
+    // edit after checking the actual arguments and tool-specific counterexamples.
+    certified() {
+      if (policies.edits.some((item) => item.mask === needed && item.checks > 0) && safe())
+        return { args, checks: hidden.length };
+    },
+    get columns() {
+      const reference = probes(profile, needed, false);
+      return Array.from({ length: 8 }, (_, mask) => {
+        const current = run(source, mask);
+        const live = !current ? '2' : sameRequest(profile, source, current) ? '3' : '0';
+        return live + reference.map((pair) => judge(pair, mask)).join('');
+      });
+    },
     verify(selection: Selection) {
-      const hidden = probes(profile, needed, true);
+      const columns = this.columns;
       for (const mask of [selection.agg, selection.seq]) {
-        // Retain only edits demonstrated by the failing call. Never generalize
-        // unused bits from a tie between equivalent candidates.
-        if ((mask & needed) !== needed || !/^3+$/u.test(columns[mask])) continue;
-        if (
-          hidden.some((pair) => judge(pair, needed) !== '3') ||
-          hidden.every((pair) => judge(pair, 0) === '3')
-        )
-          continue;
-        const args = run(source, needed);
-        if (args && sameRequest(profile, source, args)) return { args, checks: hidden.length };
+        if ((mask & needed) === needed && /^3+$/u.test(columns[mask]) && safe())
+          return { args, checks: hidden.length };
       }
     }
   };

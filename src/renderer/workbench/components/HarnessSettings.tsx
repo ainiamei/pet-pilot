@@ -2,7 +2,7 @@ import { useEffect, useState } from 'react';
 import type { Harness2Learning } from '../../../main/agent/harness2Learning';
 
 const states = {
-  ready: '离线组件已就绪',
+  ready: '内置策略已核验',
   running: '正在本机评测',
   error: '上次评测未通过',
   missing: '离线组件未安装'
@@ -96,7 +96,7 @@ export function HarnessSettings({
   }
   return (
     <section className="harness-settings" aria-labelledby="harness-heading">
-      <h3 id="harness-heading">Harness² 本机学习</h3>
+      <h3 id="harness-heading">离线策略与本机经验</h3>
       <label>
         <input
           type="checkbox"
@@ -115,7 +115,7 @@ export function HarnessSettings({
         从失败的只读工具调用学习
       </label>
       <p className="settings-hint">
-        在本机试验参数修正，验证通过后按工作区复用。关掉学习会停用已有规则。评测不重放发送、提交或写入。
+        本机仅复用通过验收的只读修正。按工作区保存，关闭后停用。不会上传对话或在本机训练模型。
       </p>
       {status && (
         <details>

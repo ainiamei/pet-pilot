@@ -172,6 +172,7 @@ async function runTaskWorkbench(win, root, scratch, copied, scenario, exercise) 
     'hardware-brain-profile',
     'get-app-bundle-info',
     'offline-model-status',
+    'harness-status',
     'model-version-status',
     'codex-config-inspect',
     'project-memory-list',

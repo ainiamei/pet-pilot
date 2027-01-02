@@ -11,8 +11,10 @@ import { app, nativeImage, net } from 'electron';
 import type { AIModelConfig } from '../../shared/types';
 import { ModelVersionStore, type ManagedModelKind } from './modelVersionStore';
 import { trackDiffusionSampling, type DiffusionSampling } from './diffusionProgress';
+import { BundledAdapter } from './industrialAdapter';
 import { TextSlot, waitForTextServer, type LocalTextProgress } from './textSlot';
 
+const adapterStore = new BundledAdapter();
 const run = promisify(execFile);
 const textModel = 'Qwen3.5-4B';
 const imageModel = 'Stable Diffusion 1.5';
@@ -166,6 +168,12 @@ export async function checkOfflineModelFile(file: string, kind: 'text' | 'image'
   } finally {
     await handle.close();
   }
+}
+
+export async function offlineAdapterVersion(config: ModelPaths = {}) {
+  const { text, bundledText, draftText } = files(config);
+  if (text !== bundledText || draftText) return;
+  return (await adapterStore.resolve(bundledText))?.version;
 }
 
 export function offlineModelStatus(config: ModelPaths = {}) {
@@ -329,7 +337,8 @@ async function startServer(
   signal?: AbortSignal,
   embeddings = false,
   mmproj?: string,
-  draftModel?: string
+  draftModel?: string,
+  adapter?: string
 ) {
   const isCurrent = () => !quitting && !signal?.aborted && (activeServer === instance || probeServer === instance || embeddingServer === instance);
   const port = await localPort();
@@ -347,6 +356,7 @@ async function startServer(
     mmproj: validMmproj,
     draftModel: validDraft
   });
+  if (adapter && !embeddings && !validMmproj && !validDraft) args.push('--lora', adapter);
   const child = spawn(server, args, { cwd: path.dirname(server), windowsHide: true,
     env: { ...nativeEnv(), LLAMA_API_KEY: apiKey }, stdio: ['ignore', 'ignore', 'pipe'] });
   instance.child = child;
@@ -357,6 +367,7 @@ async function startServer(
   child.once('error', (error) => { failure = error; });
   child.once('exit', (code) => {
     failure ??= new Error(`退出状态 ${code}`);
+    if (instance.child !== child || (adapter && activeServer === instance && !activeServer.loaded)) return;
     if (activeServer === instance) {
       activeServer = undefined;
       cancelIdleUnload();
@@ -396,7 +407,7 @@ async function startServer(
 function textServer(config: AIModelConfig, requireVision = false) {
   if (quitting) throw new Error('应用正在退出。');
   if (requireVision) visionProjectorActivated = true;
-  const { server, text, textAlias, textMmproj, draftText } = files(config);
+  const { server, text, bundledText, textAlias, textMmproj, draftText } = files(config);
   const effectiveMmproj = resolveEffectiveTextMmproj({
     textMmproj,
     requireVision,
@@ -408,13 +419,28 @@ function textServer(config: AIModelConfig, requireVision = false) {
     if (!info) throw new Error('没有找到内置推理引擎或模型，请安装包含模型的离线版。');
     return [file, info.ino, info.mtimeMs, info.size];
   });
-  const identity = JSON.stringify([textAlias, fingerprints]);
+  const useAdapter = config.enableIndustrialAdapter !== false && text === bundledText &&
+    !effectiveMmproj && !draftText && Boolean(fileInfo(path.resolve(text, '../../industrial/manifest.json')));
+  const identity = JSON.stringify([textAlias, fingerprints, useAdapter]);
   if (activeServer && activeServer.identity !== identity) {
     if (activeServer.users) throw new Error('正在使用原模型。请在推理结束后切换模型。');
     releaseIdleBundledText(false);
   }
   const instance: TextServer = activeServer ??= { identity, users: 0, slot: new TextSlot(), loaded: false };
-  const startup = instance.ready ??= startServer(instance, server, text, textAlias, undefined, false, effectiveMmproj, draftText)
+  async function loadText() {
+    const adapter = useAdapter ? await adapterStore.resolve(text) : undefined;
+    if (adapter) {
+      try {
+        return await startServer(instance, server, text, textAlias, undefined, false, undefined, undefined, adapter.file);
+      } catch (error) {
+        if (activeServer !== instance || quitting) throw error;
+        adapterStore.disable(adapter);
+        console.warn('工业适配器启动失败，本次运行已恢复原模型。');
+      }
+    }
+    return startServer(instance, server, text, textAlias, undefined, false, effectiveMmproj, draftText);
+  }
+  const startup = instance.ready ??= loadText()
     .then((connection) => {
       if (quitting || activeServer !== instance) throw new Error('本地模型服务已停止。');
       instance.loaded = true;

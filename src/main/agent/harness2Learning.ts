@@ -71,7 +71,7 @@ export class Harness2Learning {
 
   constructor(
     private readonly file: string,
-    private readonly optimizer: HarnessOptimizer,
+    private readonly optimizer: HarnessOptimizer | undefined,
     private readonly enabled: () => boolean
   ) {
     try {
@@ -197,15 +197,16 @@ export class Harness2Learning {
       this.writable && generation === this.generation && !signal.aborted && this.enabled();
     // Never trust a persisted decision or optimizer output to dispatch anything.
     // Check the new input and fresh counterexamples even on an exact cache hit.
-    const winner = prior
-      ? { agg: mask, seq: mask }
-      : await this.optimizer.choose(
-          trials.columns,
-          history.filter((r) => !r.suspended).map((r) => r.mask),
-          signal
-        );
-    if (!winner || !eligible()) return;
-    const result = trials.verify(winner);
+    const winner =
+      !prior && this.optimizer
+        ? await this.optimizer.choose(
+            trials.columns,
+            history.filter((r) => !r.suspended).map((r) => r.mask),
+            signal
+          )
+        : undefined;
+    if (!eligible()) return;
+    const result = !this.optimizer || prior ? trials.certified() : winner && trials.verify(winner);
     if (!result) {
       if (prior) this.suspend(policyId(prior));
       return;

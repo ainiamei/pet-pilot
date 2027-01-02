@@ -9,6 +9,7 @@ module.exports = async function ({
   orchestrate,
   Harness2Learning,
   Harness2Worker,
+  prepareTrials,
   HarnessReplayGate,
   BUILTIN_TOOL_SPECS
 }) {
@@ -69,6 +70,8 @@ module.exports = async function ({
     assert.equal(await worker.choose(['2', '3'], [], AbortSignal.abort()), undefined);
     const missing = new Harness2Worker(scratch);
     assert.equal(await missing.choose(['2', '3']), undefined);
+    const evidence = { surfaces: {}, edits: [] };
+    const desktop = new Harness2Learning(path.join(scratch, 'desktop.json'), undefined, () => true);
     const gate = new HarnessReplayGate(path.join(scratch, 'gate.json'), worker);
     for (const surface of ['browser', 'desktop', 'file']) {
       const result = await gate.validate(surface);
@@ -77,8 +80,37 @@ module.exports = async function ({
       assert.equal(result.heldOut.candidate.unintended, 0);
       assert.equal(result.heldOut.candidate.repeats, 0);
       assert.equal(result.heldOut.candidate.success, result.heldOut.candidate.fixtures);
+      evidence.surfaces[surface] = result.heldOut.candidate;
       console.log('PASS upstream recovery', surface, result.selection, result.heldOut.candidate);
     }
+    for (let mask = 1; mask < 8; mask++) {
+      const args = {
+        [mask & 1 ? 'file' : 'path']: 'input.txt',
+        ...(mask & 2 ? { startLine: '2' } : {}),
+        ...(mask & 4 ? { lineNumbers: 'false' } : {})
+      };
+      const trial = prepareTrials('read_file', schemas.get('read_file'), args);
+      const selection = await worker.choose(trial.columns);
+      const approved = trial.verify(selection);
+      assert.ok(approved, 'Unverified edit ' + mask);
+      if (process.env.INTOVO_EXPORT_POLICIES !== '1') {
+        const repair = await desktop.prepare(
+          scratch,
+          'read_file',
+          schemas.get('read_file'),
+          args,
+          'case-' + mask,
+          signal
+        );
+        assert.deepEqual(repair?.args, approved.args);
+        assert.equal(repair.finish('success'), true);
+      }
+      evidence.edits.push({ mask, checks: approved.checks });
+    }
+    const file = path.join(root, 'src/main/agent/verifiedPolicies.json');
+    if (process.env.INTOVO_EXPORT_POLICIES === '1')
+      fs.writeFileSync(file, JSON.stringify(evidence, null, 2) + '\n');
+    assert.deepEqual(JSON.parse(fs.readFileSync(file, 'utf8')), evidence);
     // Prefetch must not bypass argument validation or execute an invalid query.
     const queried = [];
     const parallel = await orchestrate(

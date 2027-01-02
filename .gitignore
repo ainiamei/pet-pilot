@@ -32,3 +32,12 @@ npm-debug.log*
 license-signing-private.pem
 issued-ledger.csv
 manager-v1.json
+
+# R&D only. Never commit model or customer artifacts.
+research/**/__pycache__/
+research/.venv/
+research/runs/
+research/private/
+research/*.local.json
+research/**/*.gguf
+research/**/*.safetensors

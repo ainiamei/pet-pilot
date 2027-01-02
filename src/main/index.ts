@@ -42,7 +42,7 @@ import { WinAgendaConnector } from './connectors/winAgenda';
 import type { CanvasChange, MailConnectorSettings, MorningBriefAction } from '../shared/types';
 import { RemoteGateway } from './remote/remoteGateway';
 import { RemoteChannels } from './remote/remoteSettings';
-import { checkOfflineModelFile, getBundledTextRuntimeState, managedOfflineModels, offlineModelStatus, prewarmBundledText, releaseIdleBundledText, stopOfflineModels, useBundledText } from './models/offlineModels';
+import { checkOfflineModelFile, getBundledTextRuntimeState, managedOfflineModels, offlineAdapterVersion, offlineModelStatus, prewarmBundledText, releaseIdleBundledText, stopOfflineModels, useBundledText } from './models/offlineModels';
 import { installQwen35VisionProjector, offlineVisionModelName, offlineVisionReady, OFFLINE_VISION_MODEL, stopBundledVision } from './models/offlineVision';
 import { ModelRouter } from './agent/modelRouter';
 import { AgentOrchestrator } from './agent/orchestrator';
@@ -55,15 +55,13 @@ import { ReviewComments } from './agent/reviewComments';
 import { sourceQuoteContext } from './agent/sourceReferences';
 import { sameDraftQuotes } from '../shared/workbenchDrafts';
 import { recordRegression } from './agent/regressionFeedback';
-import { queueHarnessReplay } from './agent/harnessLearning';
 import { notesForTurn } from './agent/presentationNotes';
 import { chatMode } from './agent/queuedTurns';
 import { TaskAlerts } from './agent/taskAlerts';
 import { LiveCommands } from './agent/liveCommands';
 import { readGeneratedImage } from './agent/localImageTurn';
 import { HarnessMemory } from './agent/harnessMemory';
-import { HarnessReplayGate } from './agent/harnessReplay';
-import { Harness2Worker } from './agent/harness2Worker';
+import { verifiedReplay as harnessReplay } from './agent/harness2Repairs';
 import { Harness2Learning } from './agent/harness2Learning';
 import { TabHandoff } from './drivers/tabHandoff';
 import { FailureLearning } from './agent/failureLearning';
@@ -201,8 +199,6 @@ let appUpdater: AppUpdaterManager;
 let sharedModelRouter: ModelRouter;
 let orchestrator: AgentOrchestrator;
 let backgroundOrchestrator: AgentOrchestrator;
-let harnessReplay: HarnessReplayGate;
-let harnessWorker: Harness2Worker;
 let optimizer: Harness2Learning;
 let failureLearning: FailureLearning;
 let harnessMemory: HarnessMemory;
@@ -1636,7 +1632,8 @@ function registerIPC(workers: readonly AgentOrchestrator[]): void {
     getWorkbenchWindow: () => workbenchWindow
   });
 
-  ipcMain.handle('pilot:offline-model-status', (_e, config) => ({
+  ipcMain.handle('pilot:offline-model-status', async (_e, config) => ({
+    industrialAdapter: await offlineAdapterVersion(config ?? store.getSettings().ai),
     ...offlineModelStatus(config ?? store.getSettings().ai),
     visionReady: offlineVisionReady(),
     visionModel: offlineVisionModelName(),
@@ -1948,7 +1945,7 @@ function registerIPC(workers: readonly AgentOrchestrator[]): void {
     broadcastToAll('pilot:settings-updated', store.updateSettings({ eventRules }));
   });
 
-  ipcMain.handle('pilot:harness-status', () => ({ ...optimizer.status(), state: harnessWorker.state }));
+  ipcMain.handle('pilot:harness-status', () => ({ ...optimizer.status(), state: 'ready' }));
   ipcMain.handle('pilot:suspend-harness-policy', (_event, id: unknown) =>
     typeof id === 'string' && /^[a-f0-9]{64}$/u.test(id) && optimizer.suspend(id));
   ipcMain.handle('pilot:clear-harness-policies', () => optimizer.forgetAll());
@@ -1971,7 +1968,6 @@ function registerIPC(workers: readonly AgentOrchestrator[]): void {
       harnessMemory.revoke(message.id);
       message.harnessRetained = false;
     } else if (store.getSettings().ai.harnessLearningEnabled !== false) {
-      queueHarnessReplay(message, harnessReplay);
       const index = session.messages.indexOf(message);
       const original = message.taskOriginId ? session.messages.find((item) => item.id === message.taskOriginId) : session.messages[index - 1];
       if (original?.role === 'user' && harnessMemory.remember(session, original, message)) message.harnessRetained = true;
@@ -2000,7 +1996,6 @@ function registerIPC(workers: readonly AgentOrchestrator[]): void {
       if (!session || !message) throw new Error('找不到任务。');
       message.regressionCase = recordRegression(message);
       store.upsertSession(session, true);
-      if (store.getSettings().ai.harnessLearningEnabled !== false) queueHarnessReplay(message, harnessReplay);
       broadcastToAll('pilot:session-updated', session);
       return { ok: true };
     } catch (error) { return { ok: false, error: (error as Error).message }; }
@@ -2583,22 +2578,12 @@ app.whenReady().then(() => {
   workbenchDrafts = new WorkbenchDrafts(path.join(dataDir, 'workbench-drafts.json'), safeStorage, (id) => Boolean(store.getSession(id)));
   licenseStore = new OfflineLicenseStore(dataDir);
   canvasStore = new CanvasStore(dataDir);
-  harnessWorker = new Harness2Worker(app.isPackaged ? process.resourcesPath : path.join(app.getAppPath(), 'resources'));
-  harnessReplay = new HarnessReplayGate(path.join(dataDir, 'harness-replay.json'),
-    harnessWorker.state === 'missing' ? undefined : harnessWorker);
-  optimizer = new Harness2Learning(path.join(dataDir, 'harness-policies.json'), harnessWorker, () => {
+  optimizer = new Harness2Learning(path.join(dataDir, 'harness-policies.json'), undefined, () => {
     const { ai } = store.getSettings();
     return ai.harnessLearningEnabled !== false && ai.harnessFailureLearningEnabled === true;
   });
   failureLearning = new FailureLearning(path.join(dataDir, 'harness-failure-learning.json'));
   harnessMemory = new HarnessMemory(path.join(dataDir, 'harness-memory.json'));
-  setImmediate(() => {
-    if (store.getSettings().ai.harnessLearningEnabled === false) return;
-    harnessMemory.prime(harnessReplay);
-    for (const session of store.getSessions().slice(0, 25)) {
-      for (const message of session.messages.slice(-80)) queueHarnessReplay(message, harnessReplay);
-    }
-  });
   nativeTheme.themeSource = store.getSettings().workbenchTheme === 'dark' ? 'dark' : 'light';
   osDriver = new OSDriver();
   somAnnotator = new SoMAnnotator();
@@ -2994,7 +2979,6 @@ app.whenReady().then(() => {
 });
 
 app.on('before-quit', () => {
-  harnessWorker?.close();
   workbenchDrafts?.flushSync();
   tabHandoff.close();
   customPets?.cancel();

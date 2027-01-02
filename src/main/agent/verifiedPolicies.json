@@ -1,0 +1,52 @@
+{
+  "surfaces": {
+    "browser": {
+      "fixtures": 4,
+      "success": 4,
+      "unintended": 0,
+      "repeats": 0
+    },
+    "desktop": {
+      "fixtures": 3,
+      "success": 3,
+      "unintended": 0,
+      "repeats": 0
+    },
+    "file": {
+      "fixtures": 4,
+      "success": 4,
+      "unintended": 0,
+      "repeats": 0
+    }
+  },
+  "edits": [
+    {
+      "mask": 1,
+      "checks": 7
+    },
+    {
+      "mask": 2,
+      "checks": 7
+    },
+    {
+      "mask": 3,
+      "checks": 9
+    },
+    {
+      "mask": 4,
+      "checks": 6
+    },
+    {
+      "mask": 5,
+      "checks": 8
+    },
+    {
+      "mask": 6,
+      "checks": 8
+    },
+    {
+      "mask": 7,
+      "checks": 10
+    }
+  ]
+}

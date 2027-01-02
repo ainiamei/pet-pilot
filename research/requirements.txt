@@ -1,0 +1,3 @@
+# Python 3.12. The three upstream packages are installed separately with --no-deps.
+langchain-core==1.8.1
+pydantic==2.14.4

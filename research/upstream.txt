@@ -1,0 +1,4 @@
+rsicomposer @ git+https://github.com/FreedomIntelligence/RSIComposer.git@7d96c11747ebf560e935a660364fa2c2371a9c6c
+rsimonitor @ git+https://github.com/FreedomIntelligence/RSIComposer.git@7d96c11747ebf560e935a660364fa2c2371a9c6c#subdirectory=src/rsimonitor
+harness2 @ git+https://github.com/google-research/harness2.git@6868817518876de8fd170c6a8354daca273b6191
+harness-zero @ git+https://github.com/metaevo-ai/harness-zero.git@5a83d6ce7fcff332d7f643472ccd328f39cd6037

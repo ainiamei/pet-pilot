@@ -708,6 +708,7 @@ export interface AIModelConfig {
   harnessFailureLearningEnabled?: boolean;
   localTextModelPath?: string;
   localDraftModelPath?: string;
+  enableIndustrialAdapter?: boolean;
   enableSpeculativeDecoding?: boolean;
   localImageModelPath?: string;
   provider: 'openai' | 'openai_responses' | 'ollama' | 'anthropic' | 'gemini';

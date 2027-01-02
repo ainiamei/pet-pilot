@@ -25,7 +25,6 @@ async function pack() {
       directories: { output: path.join(releaseRoot, 'windows-x64-offline') },
       win: { extraResources: [extraResource] },
       afterPack: async ({ appOutDir }) => {
-        require('./intovo-harness.cjs').verifyWorker(path.join(appOutDir, 'resources', 'harness2'));
         const offline = path.join(appOutDir, 'resources', 'offline');
         if (dirOnly) {
           const source = path.join(resource.from, 'models');
@@ -44,6 +43,7 @@ async function pack() {
           }
         }
         await verifyOfflineWeights(offline);
+        await require('./intovo-adapter.cjs').stageAdapter(offline);
         for (const [folder, binary] of [['llama', 'llama-server.exe'], ['diffusion', 'sd-cli.exe']]) {
           const cwd = path.join(offline, folder);
           await probe(path.join(cwd, binary), ['--help'], { cwd, windowsHide: true, timeout: 15000 });

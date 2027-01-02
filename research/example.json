@@ -1,0 +1,24 @@
+{
+  "dataset": "research/private/cohort",
+  "teacher": {
+    "port": 9101,
+    "model": "industrial-teacher"
+  },
+  "reviewer": {
+    "port": 9102,
+    "model": "industrial-reviewer"
+  },
+  "max_tokens": 3000000,
+  "seconds": 14400,
+  "reply_limit": 1200,
+  "version": "industrial-r1",
+  "min_examples": 32,
+  "min_holdout": 20,
+  "min_accuracy": 0.9,
+  "train": false,
+  "base_hf": "/srv/models/qwen35-4b",
+  "base_gguf": "/srv/desktop/models/text.gguf",
+  "converter": "/srv/llama.cpp/convert_lora_to_gguf.py",
+  "server": "/srv/llama.cpp/build/bin/llama-server",
+  "steps": 80
+}

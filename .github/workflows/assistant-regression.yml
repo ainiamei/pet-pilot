@@ -4,6 +4,7 @@ on:
   push:
     branches: [main]
     paths:
+      - 'research/**'
       - 'drivers-native/**'
       - 'resources/bin/**'
       - 'resources/tab-extension/**'
@@ -25,6 +26,25 @@ permissions:
   contents: read
 
 jobs:
+  industrial:
+    name: Industrial offline pipeline
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7.6.0
+        with:
+          version: '0.12.5'
+          enable-cache: false
+      - run: uvx ruff@0.16.3 check research && uvx ruff@0.16.3 format --check research
+      - name: Test RSIComposer recovery and upstream Harness² and Harness-Zero
+        run: |
+          uv venv --python 3.12
+          uv pip install -r research/requirements.txt
+          uv pip install --no-deps -r research/upstream.txt
+          PYTHONPATH=research:drivers-native/harness .venv/bin/python -m unittest discover -s research/tests -v
   dispatch:
     name: Task dispatch on ${{ matrix.os }}
     runs-on: ${{ matrix.os }}

@@ -96,8 +96,8 @@ async function pack() {
           for (const file of modelFiles) {
             await run('/bin/cp', ['-c', path.join(resource.from, 'models', file), path.join(target, file)]);
           }
+          await require('./intovo-adapter.cjs').stageAdapter(path.dirname(target));
           if (local) await require('./afterPack.cjs')(context);
-          require('./intovo-harness.cjs').verifyWorker(path.resolve(target, '../../harness2'));
         },
         ...(local ? { dmg: { sign: false } } : {})
       }

@@ -22,6 +22,7 @@ export default function SettingsTab({ model }: { model: WorkbenchState }) {
   } = model;
   const [offline, setOffline] = useState<{
     textReady: boolean; imageReady: boolean; visionReady: boolean;
+    industrialAdapter?: string;
     textModel: string; imageModel: string; visionModel: string;
   }>();
   const [savingNotifications, setSavingNotifications] = useState(false);
@@ -153,6 +154,18 @@ export default function SettingsTab({ model }: { model: WorkbenchState }) {
           </div>
           {offline && <div className="settings-hint" role="status">
             <div>本地推理：{offline.textReady ? offline.textModel + ' 已就绪' : '需要离线版'}</div>
+            {offline.industrialAdapter && (
+              <label>
+                <input
+                  type="checkbox"
+                  checked={settings.ai.enableIndustrialAdapter !== false}
+                  onChange={(event) => setSettings({
+                    ...settings, ai: { ...settings.ai, enableIndustrialAdapter: event.target.checked }
+                  })}
+                />
+                工业文本适配器 {offline.industrialAdapter} · 关闭并保存后恢复原模型
+              </label>
+            )}
             <div>本地绘图：{offline.imageReady ? offline.imageModel + ' 已就绪' : '需要离线版'}</div>
             <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap', marginTop: 2 }}>
               <span>本地视觉：{offline.visionReady ? offline.visionModel + ' 已就绪' : '未安装视觉投影权重 (mmproj)'}</span>
