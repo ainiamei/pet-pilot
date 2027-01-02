@@ -286,6 +286,18 @@ const pilotAPI = {
   // Agent sessions & execution
   getRemoteChannels: () => ipcRenderer.invoke('pilot:remote-channels'),
   saveRemoteChannel: (params: import('../shared/types').RemoteChannelUpdate) => ipcRenderer.invoke('pilot:save-remote-channel', params),
+  startRemotePairing: (params: {
+    provider: 'telegram' | 'feishu' | 'wecom';
+    appId?: string;
+    secret?: string;
+    profile?: import('../shared/types').RemoteChannelUpdate['profile'];
+    brief?: boolean;
+    progressScreens?: boolean;
+  }) => ipcRenderer.invoke('pilot:remote-pairing-start', params),
+  getRemotePairingStatus: (provider: 'telegram' | 'feishu' | 'wecom') =>
+    ipcRenderer.invoke('pilot:remote-pairing-status', provider),
+  cancelRemotePairing: (provider: 'telegram' | 'feishu' | 'wecom') =>
+    ipcRenderer.invoke('pilot:remote-pairing-cancel', provider),
   saveMorningBrief: (params: import('../shared/types').MorningBriefSettings) => ipcRenderer.invoke('pilot:save-morning-brief', params),
   runMorningBrief: (params?: import('../shared/types').MorningBriefSettings) => ipcRenderer.invoke('pilot:run-morning-brief', params),
   getMailConnection: () => ipcRenderer.invoke('pilot:mail-connection'),

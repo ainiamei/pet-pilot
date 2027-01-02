@@ -143,7 +143,8 @@ buildSync({
       "export { ModelRouter } from './src/main/agent/modelRouter';",
       "export { computeLicenseExpiryWarning } from './src/renderer/workbench/components/LicenseExpiryBanner';",
       "export { detectWindowsGpuInfo, resolveWindowsInferenceProfile, buildWindowsLlamaServerFlags } from './src/main/models/winInferenceTuning';",
-      "export { resolveWindowsFontFallback, normalizeWindowsDeliveryPath, discoverWindowsDeliveryToolchain } from './src/main/system/windowsDeliveryParity';"
+      "export { resolveWindowsFontFallback, normalizeWindowsDeliveryPath, discoverWindowsDeliveryToolchain } from './src/main/system/windowsDeliveryParity';",
+      "export { RemotePairingManager, parsePairingCommand } from './src/main/remote/remotePairing';"
     ].join('\n'),
     resolveDir: root,
     loader: 'ts'
@@ -509,7 +510,9 @@ const {
   buildWindowsLlamaServerFlags,
   resolveWindowsFontFallback,
   normalizeWindowsDeliveryPath,
-  discoverWindowsDeliveryToolchain
+  discoverWindowsDeliveryToolchain,
+  RemotePairingManager,
+  parsePairingCommand
 } = require(bundle);
 
 app.setPath('userData', path.join(scratch, 'userdata'));
@@ -8280,6 +8283,58 @@ rl.on('line', (l) => {
     assert.equal(fullReport.windows.ready, true);
     assert.equal(fullReport.https.ready, true);
     console.log('PASS 137. Windows Lite NSIS packager dry-run and dual-platform signing/HTTPS preflight verified');
+  }
+
+  // 138. M4: 1-Click /bind 6-Digit Pairing for Feishu / WeCom / Telegram (DM-only, constant-time, auto-expire)
+  {
+    assert.equal(parsePairingCommand('/bind 654321'), '654321');
+    assert.equal(parsePairingCommand('绑定 123456'), '123456');
+    assert.equal(parsePairingCommand('/bind 12'), null);
+
+    const pm = new RemotePairingManager();
+    const now = 1_700_000_000_000;
+    const sess = pm.startPairing('feishu', 60_000, now);
+    assert.match(sess.code, /^\d{6}$/);
+    assert.equal(sess.status, 'waiting');
+
+    // Group chat must be rejected to prevent hijacking
+    const grpAttempt = pm.tryConsumePairing(
+      'feishu',
+      { direct: false, recipient: 'oc_group1', operator: 'ou_attacker', text: `/bind ${sess.code}` },
+      now + 5000
+    );
+    assert.equal(grpAttempt.handled, true);
+    assert.equal(grpAttempt.matched, false);
+    assert.match(grpAttempt.replyText || '', /私聊/);
+
+    // Wrong code rejected cleanly
+    const wrongAttempt = pm.tryConsumePairing(
+      'feishu',
+      { direct: true, recipient: 'oc_dm1', operator: 'ou_owner', text: '/bind 000000' },
+      now + 6000
+    );
+    assert.equal(wrongAttempt.matched, false);
+
+    // Valid DM code binds recipient & operator and prevents replay
+    const okBind = pm.tryConsumePairing(
+      'feishu',
+      { direct: true, recipient: 'oc_dm1', operator: 'ou_owner', text: `/bind ${sess.code}` },
+      now + 7000
+    );
+    assert.equal(okBind.handled, true);
+    assert.equal(okBind.matched, true);
+    assert.equal(okBind.recipient, 'oc_dm1');
+    assert.equal(okBind.operator, 'ou_owner');
+    assert.equal(pm.getStatus('feishu', now + 8000)?.status, 'paired');
+
+    // Replay of same code after pairing must fail
+    const replay = pm.tryConsumePairing(
+      'feishu',
+      { direct: true, recipient: 'oc_dm2', operator: 'ou_other', text: `/bind ${sess.code}` },
+      now + 9000
+    );
+    assert.equal(replay.matched, false);
+    console.log('PASS 138. 1-click /bind 6-digit pairing secures DM-only auto-binding for Feishu/WeCom/Telegram');
   }
 }
 

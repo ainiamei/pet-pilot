@@ -15,8 +15,36 @@ function ChannelForm({ channel, onSave }: {
   const [saved, setSaved] = useState('');
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
+  const [pairing, setPairing] = useState<{ code: string; status: string; instruction: string; boundRecipient?: string } | null>(null);
   const recipientLabel = draft.provider === 'telegram' ? '单聊用户 ID' :
     draft.provider === 'feishu' ? '单聊 Chat ID' : '企微用户 ID';
+
+  useEffect(() => {
+    setDraft((prev) => ({
+      ...prev,
+      recipient: channel.recipient || prev.recipient,
+      operator: channel.operator || prev.operator
+    }));
+  }, [channel.recipient, channel.operator]);
+
+  useEffect(() => {
+    if (!pairing || pairing.status !== 'waiting') return;
+    const timer = setInterval(async () => {
+      try {
+        const st = await window.pilotAPI?.getRemotePairingStatus?.(draft.provider);
+        if (st) {
+          setPairing(st);
+          if (st.status === 'paired') {
+            setSaved('✅ 手机端配对成功！已自动回填单聊与操作者 ID。');
+            const latest = await window.pilotAPI.getRemoteChannels();
+            onSave(latest);
+          }
+        }
+      } catch {}
+    }, 2000);
+    return () => clearInterval(timer);
+  }, [pairing, draft.provider, onSave]);
+
   return <form className="connections-form" onSubmit={async (event) => {
     event.preventDefault();
     setBusy(true);
@@ -41,10 +69,10 @@ function ChannelForm({ channel, onSave }: {
       {draft.provider !== 'telegram' && <label className="form-field">{draft.provider === 'feishu' ? '飞书 App ID' : '智能机器人 ID'}
         <input type="text" value={draft.appId} onChange={(e) => setDraft({ ...draft, appId: e.target.value })} spellCheck={false} />
       </label>}
-      <label className="form-field">{recipientLabel}
+      <label className="form-field">{recipientLabel}（可留空通过配对码自动识别）
         <input type="text" value={draft.recipient} onChange={(e) => setDraft({ ...draft, recipient: e.target.value })} spellCheck={false} />
       </label>
-      {draft.provider === 'feishu' && <label className="form-field">操作者 Open ID
+      {draft.provider === 'feishu' && <label className="form-field">操作者 Open ID（可留空通过配对码自动识别）
         <input type="text" value={draft.operator} onChange={(e) => setDraft({ ...draft, operator: e.target.value })} spellCheck={false} />
       </label>}
       <label className="form-field">{draft.provider === 'telegram' ? 'Bot Token' : '应用密钥'}
@@ -61,8 +89,34 @@ function ChannelForm({ channel, onSave }: {
       <label><input type="checkbox" checked={draft.brief} onChange={(e) => setDraft({ ...draft, brief: e.target.checked })} /> 在此渠道接收晨间简报</label>
       <label><input type="checkbox" checked={draft.progressScreens === true}
         onChange={(event) => setDraft({ ...draft, progressScreens: event.target.checked })} /> 接收远程网页任务的脱敏进度截图</label>
+      <button type="button" className="btn btn-ghost" disabled={busy} onClick={async () => {
+        setBusy(true);
+        setError('');
+        setSaved('');
+        try {
+          const res = await window.pilotAPI?.startRemotePairing?.({
+            provider: draft.provider,
+            appId: draft.appId,
+            secret: draft.secret,
+            profile: draft.profile,
+            brief: draft.brief,
+            progressScreens: draft.progressScreens
+          });
+          if (!res?.ok) throw new Error(res?.error || '生成配对码失败');
+          if (res.channels) onSave(res.channels);
+          setDraft((v) => ({ ...v, enabled: true, secret: undefined }));
+          setPairing(res.pairing);
+        } catch (err) { setError((err as Error).message); }
+        finally { setBusy(false); }
+      }}>🔗 生成 6 位配对码（免填 ID）</button>
       <button type="submit" className="btn btn-primary" disabled={busy}>{busy ? '正在保存…' : '保存渠道'}</button>
     </div>
+    {pairing && (
+      <div style={{ marginTop: 8, padding: '8px 10px', borderRadius: 8, background: 'var(--bg-subtle, rgba(59,130,246,0.12))', fontSize: 12.5 }}>
+        <strong>{pairing.status === 'paired' ? '✅ 已完成配对绑定' : `🔑 一次性配对码：${pairing.code}`}</strong>
+        <div style={{ marginTop: 3, opacity: 0.85 }}>{pairing.instruction}</div>
+      </div>
+    )}
     {error && <p className="connection-error" role="alert">{error}</p>}
     {saved && <p className="connection-status" role="status">{saved}</p>}
   </form>;

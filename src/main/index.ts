@@ -1751,6 +1751,23 @@ function registerIPC(workers: readonly AgentOrchestrator[]): void {
     try { return { ok: true, channels: await remoteChannels.save(input) }; }
     catch (error) { return { ok: false, error: (error as Error).message }; }
   });
+  ipcMain.handle('pilot:remote-pairing-start', async (_e, input: {
+    provider: 'telegram' | 'feishu' | 'wecom';
+    appId?: string;
+    secret?: string;
+    profile?: RemoteChannelUpdate['profile'];
+    brief?: boolean;
+    progressScreens?: boolean;
+  }) => {
+    try { return { ok: true, ...(await remoteChannels.startPairing(input)) }; }
+    catch (error) { return { ok: false, error: (error as Error).message }; }
+  });
+  ipcMain.handle('pilot:remote-pairing-status', (_e, provider: 'telegram' | 'feishu' | 'wecom') => {
+    return remoteChannels.getPairingStatus(provider);
+  });
+  ipcMain.handle('pilot:remote-pairing-cancel', (_e, provider: 'telegram' | 'feishu' | 'wecom') => {
+    return { ok: remoteChannels.cancelPairing(provider) };
+  });
   ipcMain.handle('pilot:save-morning-brief', (_e, input: MorningBriefSettings) => {
     if (!['darwin', 'win32'].includes(process.platform) || !/^([01]\d|2[0-3]):[0-5]\d$/.test(input.time) ||
         (input.enabled && !input.calendar && !input.reminders && !input.notes && !input.mail)) {
