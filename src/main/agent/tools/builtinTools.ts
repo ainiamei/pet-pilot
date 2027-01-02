@@ -1904,6 +1904,7 @@ export async function executeBuiltinTool(
 
     case 'write_file': {
       const filePath = resolvePath(args.path);
+      if (/\.dwg$/iu.test(filePath)) return { outcome: 'blocked', text: 'DWG 需要由制图工具生成，不能写入文本。' };
       if (officeFormat(filePath) || /\.pdf$/iu.test(filePath)) {
         return { outcome: 'blocked', text: '请用 export_office_document 生成 Word、PDF、Excel 或 PowerPoint，正文填入 markdown，或用 office_file 修改现有 Office 文件。' };
       }
@@ -1947,6 +1948,7 @@ export async function executeBuiltinTool(
 
     case 'edit_file': {
       const filePath = resolvePath(args.path);
+      if (/\.dwg$/iu.test(filePath)) return { outcome: 'blocked', text: 'DWG 不支持文本修改，请在原图预览中指定图元。' };
       if (officeFormat(filePath) || /\.pdf$/iu.test(filePath)) return { outcome: 'blocked', text: '请使用 office_file 局部编辑 Office 文件并保存可编辑副本。PDF 请从原稿重新导出。' };
       if (!fs.existsSync(filePath)) return { outcome: 'blocked', text: `文件不存在：${filePath}` };
       const target = String(args.target || '');

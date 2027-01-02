@@ -2,6 +2,7 @@ import { lstat, open, stat } from 'node:fs/promises';
 import { constants, lstatSync, type BigIntStats } from 'node:fs';
 import { coarseFileDigest } from '../store/fileVersionGuard';
 import { readPdfBody } from '../office/pdfDelivery';
+import { cadDrawing } from '../cad/dwg';
 import { createHash } from 'node:crypto';
 import * as path from 'node:path';
 import type { SemanticBrowserEngine } from '../drivers/browserEngine';
@@ -241,7 +242,10 @@ export async function verifyTaskChecks(
             return false;
         }
         const format = officeFormat(check.path);
-        if (/\.pdf$/iu.test(check.path)) {
+        if (/\.dwg$/iu.test(check.path)) {
+          const drawing = await cadDrawing({ action: 'inspect', path: check.path }, path.dirname(check.path));
+          if (!drawing.entities.length || drawing.readOnlyReason) return false;
+        } else if (/\.pdf$/iu.test(check.path)) {
           await readPdfBody(check.path);
         } else if (format === 'pptx') {
           const layout = await inspectOfficeDelivery(check.path);
@@ -263,7 +267,7 @@ export async function verifyTaskChecks(
               : await stat(check.path, { bigint: true });
           return fileVersion(latest) === version;
         }
-        if (format) return fileVersion(await stat(check.path, { bigint: true })) === version;
+        if (format || /\.dwg$/iu.test(check.path)) return fileVersion(await stat(check.path, { bigint: true })) === version;
         const buffer = Buffer.alloc(1);
         return (await handle.read(buffer, 0, 1, 0)).bytesRead === 1;
       } catch {

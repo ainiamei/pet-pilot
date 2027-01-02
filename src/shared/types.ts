@@ -359,6 +359,7 @@ export interface ChatMessage {
   imagePrompt?: string;
   artifacts?: string[];
   presentationFiles?: import('./presentation').PresentationFile[];
+  cadSnapshot?: import('./cad').CadSnapshot;
   slidePdf?: { sourceId: string; digest: string; file: string };
   presentationQuestion?: import('./presentation').PresentationQuestion;
   chartCorrectionFor?: string;

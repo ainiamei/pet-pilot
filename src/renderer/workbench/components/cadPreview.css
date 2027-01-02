@@ -1,0 +1,82 @@
+.cad-preview {
+  margin: 12px 0;
+  max-width: 620px;
+  border: 1px solid var(--line);
+  border-radius: 14px;
+  background: var(--surface);
+  overflow: hidden;
+  color: var(--text);
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
+}
+.cad-preview figcaption,
+.cad-controls {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  padding: 10px 14px;
+  gap: 8px;
+  overflow-wrap: anywhere;
+}
+.cad-preview figcaption span:last-child,
+.cad-note {
+  color: var(--secondary);
+}
+.cad-preview svg {
+  display: block;
+  width: 100%;
+  height: clamp(200px, 35vh, 360px);
+  background: radial-gradient(var(--line) 0.8px, transparent 1px) center/18px 18px;
+}
+.cad-preview svg :is(line, path, polygon, polyline, circle) {
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.65;
+  vector-effect: non-scaling-stroke;
+}
+.cad-preview svg text {
+  fill: currentColor;
+  paint-order: stroke;
+  stroke: var(--surface);
+  stroke-width: 0.22em;
+}
+.cad-preview .cad-dimension {
+  color: var(--secondary);
+  pointer-events: none;
+}
+.cad-preview .cad-dimension line {
+  stroke-width: 0.9;
+}
+.cad-preview .cad-active circle {
+  fill: var(--accent-bg);
+  fill-opacity: 0.35;
+  stroke: var(--accent);
+  stroke-width: 3;
+}
+.cad-preview:has(select) circle:hover {
+  cursor: pointer;
+  stroke: var(--accent);
+  stroke-width: 3;
+}
+.cad-controls {
+  border-top: 1px solid var(--line);
+}
+.cad-controls select {
+  flex: 1 1 195px;
+  min-width: 0;
+  max-width: 100%;
+  background: var(--surface);
+  color: var(--text);
+  padding: 8px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+}
+.cad-preview p {
+  margin: 6px 14px;
+  color: var(--accent-text);
+}
+.cad-controls :focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}

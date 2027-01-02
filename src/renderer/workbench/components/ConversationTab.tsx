@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from
 import { BranchLinks, BranchOrigin } from './ConversationBranches';
 import { editableMessage, visiblePrompt } from '../../../shared/conversationBranch';
 import { ChartEvidencePreview, PresentationPreview } from './PresentationPreview';
+import { CadPreview } from './CadPreview';
 import { ConversationOptions } from './ConversationOptions';
 import type { AgentSession, ChatMessage, ExecutionMode, PlanStep, SubAgentWorkerStatus, ToolCallEntry } from '../../../shared/types';
 import { useComposerMentions } from './ComposerMentions';
@@ -955,6 +956,15 @@ export default function ConversationTab({ model, jump, onJumpHandled }: {
                 {desktopAvailable && !msg.inherited && !!msg.chartEvidence?.pages.length &&
                   <ChartEvidencePreview source={history.find(turn => turn.id === msg.chartEvidence?.messageId)}
                     sessionId={currentSession.id} evidence={msg.chartEvidence} onReady={followProgress} onEdit={editSlide} />}
+                {desktopAvailable && msg.cadSnapshot && !msg.inherited && (
+                  <CadPreview key={msg.id} snapshot={msg.cadSnapshot}
+                    onPick={index === history.length - 1 && !checkpoint && !turnRunning && !queuedTurnCount &&
+                      (execMode === 'auto' || execMode === 'computer_use') && !promptInput.trim() &&
+                      !attachments.length && !pastedImages.length && !selectedSkill ? instruction => {
+                        updateDraft({ prompt: instruction, error: '' });
+                        composerInput.current?.focus();
+                      } : undefined} />
+                )}
                 {desktopAvailable && msg.presentationFiles?.filter(item => msg.artifacts?.includes(item.file)).map(item =>
                   <PresentationPreview key={currentSession.id + msg.id + item.file + item.version.digest}
                     file={item.file} messageId={msg.id} sessionId={currentSession.id} initialSlide={item.slide} revisedFrom={item.revisedFrom} onReady={followProgress}

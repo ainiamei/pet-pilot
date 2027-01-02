@@ -139,6 +139,7 @@ export async function evaluateToolSafety(
     toolName === 'write_file' ||
     toolName === 'edit_file' ||
     toolName === 'apply_patch' ||
+    (toolName === 'cad_drawing' && args.action !== 'inspect') ||
     toolName === 'export_office_document' ||
     (toolName === 'table_aggregate' && typeof args.outputPath === 'string' && Boolean(args.outputPath.trim())) ||
     (toolName === 'office_file' && (args.action === 'patch' || args.action === 'recalculate' || (typeof args.outputPath === 'string' && Boolean(args.outputPath.trim()))));
@@ -152,6 +153,13 @@ export async function evaluateToolSafety(
         title: '只读沙箱禁止文件写入',
         detail: `当前处于只读沙箱模式（read-only），不允许执行写入工具 ${toolName}。`,
         sandboxEscalation: true
+      };
+    }
+    if (toolName === 'cad_drawing') {
+      return {
+        requiresApproval: true, riskLevel: 'medium', sandboxEscalation: true,
+        title: '允许本次另存 DWG 图纸？',
+        detail: String(args.detail ?? '') + '将新建 ' + String(args.outputPath) + '，不覆盖已有文件。'
       };
     }
     if (toolName === 'export_office_document' && args.format === 'xlsx') {
@@ -295,10 +303,10 @@ export async function evaluateToolSafety(
 
   const writesAggregate = toolName === 'table_aggregate' && typeof args.outputPath === 'string' && args.outputPath.trim();
   if (toolName === 'write_file' || toolName === 'edit_file' || toolName === 'export_office_document' || writesAggregate ||
-      (toolName === 'office_file' && typeof args.outputPath === 'string' && args.outputPath.trim())) {
+      ((toolName === 'office_file' || toolName === 'cad_drawing') && typeof args.outputPath === 'string' && args.outputPath.trim())) {
     const targetPath = toolName === 'export_office_document' && isDocumentFormat(args.format)
       ? resolveOfficeOutputPath(args.outputPath, args.format, baseCwd)
-      : path.resolve(baseCwd, String((toolName === 'office_file' || writesAggregate ? args.outputPath : args.path) || '').trim());
+      : path.resolve(baseCwd, String((toolName === 'office_file' || toolName === 'cad_drawing' || writesAggregate ? args.outputPath : args.path) || '').trim());
     if (isPathOutsideWorkspace(targetPath, workspaceDir)) {
       return {
         requiresApproval: true,

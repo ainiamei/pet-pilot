@@ -6,6 +6,7 @@ import type { QueueChange, QueuedTurn } from '../../shared/turnQueue';
 import type { AgentSession } from '../../shared/types';
 import type { StoredTask, TaskInput } from './durableTasks';
 import { notesForTurn } from './presentationNotes';
+import { cadRequest } from '../cad/cadIntent';
 import { resolveMentionInput } from './contextMentions';
 import {
   delimitedImageLookup,
@@ -27,6 +28,15 @@ export function chatMode(input: Omit<TaskInput, 'sessionId'>, session?: AgentSes
   const mode = input.requestedMode ?? input.mode;
   if (input.source !== 'chat' || notesForTurn({ ...input, mode })) return mode;
   if (mode === 'plan' || /^\/plan(?:\s|$)/i.test(input.prompt.trim())) return 'plan';
+  if (
+    mode === 'auto' &&
+    !input.skillId &&
+    !input.sourceContext &&
+    !input.sourceQuotes?.length &&
+    !input.mentionPin &&
+    cadRequest(input.prompt, input.attachments, session?.messages.at(-1))
+  )
+    return mode;
   if (
     (mode === 'auto' ||
       ((mode === 'safe_code' || mode === 'computer_use') &&

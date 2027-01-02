@@ -1,4 +1,6 @@
 import { chatTableRequest } from './chatTableExport';
+import { cadRequest } from '../cad/cadIntent';
+import { runCadTurn } from './cadTurn';
 import { assertTaskPath } from './taskPath';
 import { assessOutputContent, assertOutputContent } from './outputContent';
 import { TextDeliveryReview } from './outputRepair';
@@ -919,11 +921,15 @@ export class AgentOrchestrator {
     const resolveTyped = !resume && !params.remote && !params.sourceContext && !params.imChoice &&
       !params.queuedAt && mode !== 'background' && mode !== 'deep_research' && mentionsIn(params.prompt);
     const quoted = Boolean(quotes?.length || mentionPin || resolveTyped);
-    const imagePreview = resume || planModeActive || quoted ? undefined : imagePreviewIntent(params);
+    const cad = !notes && !resume && !quoted && !params.remote && !params.skillId && !params.sourceContext &&
+      !params.imChoice && !params.research && !session?.goal && !session?.tabHandoffOrigin &&
+      !session?.checkpoint && !session?.plan?.some(step => step.status !== 'done') &&
+      (mode === 'auto' || mode === 'computer_use') ? cadRequest(params.prompt, params.attachments, session?.messages.at(-1)) : undefined;
+    const imagePreview = resume || planModeActive || quoted || cad ? undefined : imagePreviewIntent(params);
     const revisionFile = !quoted && !resume && !planModeActive && session && imageRevisionIntent(params)
       ? selectGeneratedImage(session.messages, { open: false }) : undefined;
     const previousPrompt = revisionFile && session ? generatedImagePrompt(session.messages, revisionFile) : undefined;
-    const imageDescription = resume || planModeActive || quoted ? undefined : previousPrompt?.slice(0, 2000) ?? directImageDescription(params);
+    const imageDescription = resume || planModeActive || quoted || cad ? undefined : previousPrompt?.slice(0, 2000) ?? directImageDescription(params);
     const imageRequest = imageDescription !== undefined;
     if (this.readOnlyChatWorker && (mode !== 'chat' || resume || params.remote || imageRequest || imagePreview?.open ||
         /^\/search(?:\s|$)/i.test(params.prompt.trim()))) {
@@ -958,7 +964,7 @@ export class AgentOrchestrator {
     const imageQuestion = !quoted && !resume && !restricted && !params.skillId && !params.sourceContext && !session.goal && !session.checkpoint &&
       (mode === 'auto' || mode === 'chat') && params.attachments?.length === 1 &&
       (imageDigitCount !== undefined || !requestsImageText(params.prompt)) && isImageQuestion(params.prompt);
-    const simpleRead = !resume && !restricted && !params.skillId && !params.sourceContext && !params.imChoice &&
+    const simpleRead = !cad && !resume && !restricted && !params.skillId && !params.sourceContext && !params.imChoice &&
       !params.research && !session.goal && !session.plan?.some(({ status }) => status !== 'done') &&
       !slashWorkflowExpansion?.matched && !claudeCmdExpansion?.matched;
     const userMessageId = randomUUID();
@@ -1269,7 +1275,7 @@ export class AgentOrchestrator {
     const localRerun = recheck?.intent === 'rerun';
     if (localRerun) assistantMsg.routeBadge = '本地复验';
     const missingModel = settings.ai.provider === 'openai' && !settings.ai.apiKey.trim() && !this.modelRouter.usesBundledText(settings.ai);
-    if (!discovery && !localRerun && !localStatus && !diagnoses && !savingTable && !pageLookup && !priorTabTask && !imageRequest && !imagePreview && !searchRequest && !weChatMessage && !fastLaneIntent && !imDispatches.length && missingModel) {
+    if (!cad && !discovery && !localRerun && !localStatus && !diagnoses && !savingTable && !pageLookup && !priorTabTask && !imageRequest && !imagePreview && !searchRequest && !weChatMessage && !fastLaneIntent && !imDispatches.length && missingModel) {
       assistantMsg.failed = true;
       assistantMsg.runStatus = 'failed';
       assistantMsg.content =
@@ -1353,6 +1359,15 @@ export class AgentOrchestrator {
     };
     this.onPresenceChange({ phase: 'planning', statusText: localStatus ? '正在核对命令记录…' : chatOnly ? '正在连接模型…' : '正在准备上下文…', sessionId: session.id });
     try {
+      if (cad) {
+        await runCadTurn(cad, {
+          session, assistantMsg, store: this.store, startedAt, signal: abortController.signal,
+          authorize: (call, waiting) => this.authorize(call.name, call.args, session,
+            Boolean(settings.ai.requireApprovalForSensitive), abortController.signal, waiting),
+          onPresenceChange: this.onPresenceChange, publishReply, registerUndo, markTool
+        });
+        return session;
+      }
       if (diagnoses) {
         // Send one bounded excerpt per question, never the conversation history,
         // older task summary or a list of tools to the diagnostic model.

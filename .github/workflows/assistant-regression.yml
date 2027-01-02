@@ -48,6 +48,11 @@ jobs:
       - run: npx tsc --noEmit
       - if: runner.os == 'macOS'
         run: npm run build:mac-driver
+      - name: Require real DWG round trips on macOS
+        if: runner.os == 'macOS'
+        run: |
+          brew install libredwg
+          echo "INTOVO_REQUIRE_DWG=1" >> "$GITHUB_ENV"
       - run: npm run build
       - run: npm run test:manager
       - run: npm run pack:manager -- --dir
