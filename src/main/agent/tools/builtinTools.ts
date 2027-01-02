@@ -1882,9 +1882,11 @@ export async function executeBuiltinTool(
       const remaining = lines.length - endIdx;
       const suffix = remaining > 0 ? `\n... (后续还有 ${remaining} 行，可传 startLine: ${endIdx + 1} 继续分段阅读)` : '';
       const text = header + smartHeadTailTruncate(formatted, 9000) + suffix;
-      const verifiedLineValue = lookup && targetLine && targetLine > startIdx && targetLine <= endIdx && formatted.length <= 9000
+      const includesTarget = targetLine && targetLine > startIdx && targetLine <= endIdx && formatted.length <= 9000;
+      const verifiedLineValue = lookup && targetLine && includesTarget
         ? lineValue(lookup, lines[targetLine - 1]) : undefined;
-      return { text, verifiedLineValue, data: { filePath, text, totalLines: lines.length, startLine: startIdx + 1, endLine: endIdx } };
+      return { text, verifiedLineValue, data: { filePath, text, totalLines: lines.length, startLine: startIdx + 1, endLine: endIdx,
+        ...(lookup && !includesTarget && { missingLine: targetLine }) } };
     }
 
     case 'table_aggregate': {

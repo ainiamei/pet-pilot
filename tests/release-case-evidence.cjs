@@ -190,6 +190,8 @@ const requiredEvidence = {
     'stableAfterRestart'
   ],
   'workbench-sources': [
+    'localComparisonLinked',
+    'missingSourceRepaired',
     'readVerified',
     'untrustedInert',
     'markdownLocated',

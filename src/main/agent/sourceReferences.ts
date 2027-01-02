@@ -142,6 +142,15 @@ export class TurnSources {
     return result.text;
   }
 
+  /** Revalidate the exact snapshot served to this turn, including file identity. */
+  current(file: string): boolean {
+    const name = this.name(file);
+    const previous = name && this.observed.get(name);
+    if (!previous) return false;
+    const live = this.capture(file);
+    return !!live && sameVersion(previous.version, live.file.version);
+  }
+
   changed(diff: FileDiffRecord) {
     for (const file of [diff.previousPath, diff.filePath]) {
       if (file) this.observed.delete(this.name(file) ?? '');

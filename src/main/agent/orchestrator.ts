@@ -73,6 +73,8 @@ import type { FailureLearning } from './failureLearning';
 import type { Harness2Learning, Repair } from './harness2Learning';
 import { supportedRead } from './harness2Repairs';
 import { parseLineLookup } from './lineLookup';
+import { runFieldComparison } from './fieldComparison';
+import { namedSources, SourceCoverage } from './namedSources';
 import { ActionObservations, isRecoveryRead, ObservationRequired, recoveryTools, type ObservationSurface } from './actionObservations';
 import { isModelInterruption } from './modelTransport';
 import { learnHarness, queueHarnessReplay, type HarnessReplayValidator } from './harnessLearning';
@@ -933,16 +935,20 @@ export class AgentOrchestrator {
       !params.queuedAt && mode !== 'background' && mode !== 'deep_research' && mentionsIn(params.prompt);
     const quoted = Boolean(quotes?.length || mentionPin || resolveTyped);
     const userMessageId = randomUUID();
-    const localFile = !notes && !resume && !quoted && !params.remote && !params.skillId && !params.sourceContext &&
+    const localInput = !notes && !resume && !quoted && !params.remote && !params.skillId && !params.sourceContext &&
       !params.imChoice && !params.research && !session?.goal && !session?.tabHandoffOrigin &&
-      !session?.checkpoint && !session?.plan?.some(step => step.status !== 'done') &&
-      (mode === 'auto' || mode === 'computer_use');
+      !session?.checkpoint && !session?.plan?.some(step => step.status !== 'done');
+    const localFile = localInput && (mode === 'auto' || mode === 'computer_use');
+    const named = localInput && !params.attachments?.length && !planModeActive && (mode === 'auto' || mode === 'safe_code')
+      ? namedSources(params.prompt) : undefined;
     const industry = !resume && !notes && !params.remote && !params.sourceContext && !params.skillId && !params.imChoice
       ? industryRequest(params.prompt, params.attachments) : undefined;
     if (industry && !localFile) industry.clarify = '请在新聊天中选择「自动」，直接附上原文件或输入要点，以便在本机处理。';
     const wordEdit = localFile && !industry ? wordRequest(params.prompt, params.attachments, session?.messages.at(-1), userMessageId) : undefined;
     const cad = localFile && !industry && !wordEdit ? cadRequest(params.prompt, params.attachments, session?.messages.at(-1)) : undefined;
-    const fileTurn = industry || wordEdit || cad;
+    const comparison = named?.fields && (!industry || (industry.task === 'bom' && !industry.clarify &&
+      !/BOM|清单|Excel|标黄|表格|差异表/i.test(params.prompt))) ? named : undefined;
+    const fileTurn = comparison || industry || wordEdit || cad;
     const imagePreview = resume || planModeActive || quoted || fileTurn ? undefined : imagePreviewIntent(params);
     const revisionFile = !quoted && !resume && !planModeActive && session && imageRevisionIntent(params)
       ? selectGeneratedImage(session.messages, { open: false }) : undefined;
@@ -1042,12 +1048,12 @@ export class AgentOrchestrator {
     const ordinaryQuestion = !slashWorkflowExpansion?.matched && !params.attachments?.length &&
       (isOrdinaryChat(params.prompt, quoted) || Boolean((mentionPin || resolveTyped) && isMentionQuestion(params.prompt)));
     const chatOnly = !!readChart || !pdfSource && !notes && !brief?.prompt && !chartChange && !slides && !savingTable && !pageLookup && !resume && !restricted && !imageRequest && !imagePreview && !searchRequest &&
-      (mode === 'chat' || !!terminalRead || mixedRead || mode === 'auto' && (ordinaryQuestion || literalQuestion) && !params.skillId && !params.sourceContext &&
+      (mode === 'chat' || !!terminalRead || mixedRead || mode === 'auto' && !named && (ordinaryQuestion || literalQuestion) && !params.skillId && !params.sourceContext &&
         (!session.checkpoint || Boolean(session.tabHandoffOrigin && session.checkpoint.handedOffAction)) &&
         !session.goal && !session.plan?.some(({ status }) => status !== 'done'));
     const userMsg: ChatMessage = {
       id: userMessageId,
-      ...(industry && { localOnly: true }),
+      ...((industry || comparison) && { localOnly: true }),
       ...(wordEdit && 'source' in wordEdit && wordEdit.source.attachmentId === userMessageId && { wordFiles: [wordEdit.source] }),
       ...(slides && 'source' in slides && slides.source.attachmentId === userMessageId && { presentationFiles: [slides.source] }),
       role: 'user',
@@ -1068,7 +1074,7 @@ export class AgentOrchestrator {
     session.messages.push(userMsg);
 
     const assistantMsg: ChatMessage = {
-      ...(industry && { localOnly: true }),
+      ...((industry || comparison) && { localOnly: true }),
       id: randomUUID(),
       role: 'assistant',
       content: '',
@@ -1387,7 +1393,8 @@ export class AgentOrchestrator {
             Boolean(settings.ai.requireApprovalForSensitive), abortController.signal, waiting),
           onPresenceChange: this.onPresenceChange, publishReply, registerUndo, markTool
         };
-        if (industry) await runIndustryTurn(industry, context);
+        if (comparison) await runFieldComparison(comparison, turnSources, context);
+        else if (industry) await runIndustryTurn(industry, context);
         else if (wordEdit) await runWordTurn(wordEdit, context);
         else if (cad) await runCadTurn(cad, context);
         return session;
@@ -2702,6 +2709,9 @@ ${session.rollingSummary}` });
       let escalatedToCloud = false;
       let escalatedAiConfig: AIModelConfig | undefined;
       let localAntiStuckCount = 0;
+      let coverage = named && !hasRequirements && !deck && !document && !pdf &&
+        intent.sources.every(({source}) => source === '本地文件')
+        ? new SourceCoverage(named, session.currentCwd || session.workspaceDir, session.workspaceDir) : undefined;
       let initialReadTools: ReadonlySet<string> | undefined;
       let verifiedLineValue: string | undefined;
       let lastResponseId: string | undefined;
@@ -2774,6 +2784,8 @@ ${session.rollingSummary}` });
             return session;
           }
           intent = currentIntent();
+          if (hasRequirements || intent.sources.some(({ source }) => source !== '本地文件')) coverage = undefined;
+          verifiedLineValue = undefined;
           retriedIntentRead = false;
           lastResponseId = undefined;
           repairToolNames = undefined;
@@ -2893,7 +2905,8 @@ ${session.rollingSummary}` });
           if (isBundledText && this.adaptiveToolWindow && tool.function.name === 'request_human_takeover') return false;
           return true;
         });
-        const lookupMissing = !deck && !document && !resume && !restricted && !hasRequirements && ['auto', 'safe_code'].includes(mode) && !actionAttempted
+        const lookupMissing = coverage ? coverage.obligations() :
+          !deck && !document && !resume && !restricted && !hasRequirements && ['auto', 'safe_code'].includes(mode) && !actionAttempted
           ? missingIntentSources(intent, requestTools, assistantMsg.toolCalls ?? []) : [];
         const draftStart = assistantMsg.content.length;
         // A file turn can end with a convincing but false completion claim.
@@ -2920,7 +2933,7 @@ ${session.rollingSummary}` });
           !hasRequirements && !verifyBeforeReply && !lookupMissing.length &&
           read?.status === 'done' && !read.harnessFailure && read.result?.trim() &&
           initialReadTools.has(read.name) && supportedRead(read.name);
-        const sourceReadTools = answeringRead ? initialReadTools : firstReadTools;
+        const sourceReadTools = coverage ? new Set(['read_file']) : answeringRead ? initialReadTools : firstReadTools;
         const focusedBundledTools = !focusOnCode && !recheck && !project.singleScript && !correction && !firstReadTools && this.adaptiveToolWindow && isBundledText && round === 1 && !handoffOrigin && !session.goal
           ? local4BMicroRoute?.allowedToolNames ??
             (intent.sources.length > 0
@@ -3010,7 +3023,7 @@ ${session.rollingSummary}` });
           offeredTools,
           (delta) => {
             streamed = true;
-            if (!signal.aborted && !lookupMissing.length && !recoverySurface && !verifyBeforeReply) appendReply(delta);
+            if (!signal.aborted && !lookupMissing.length && !recoverySurface && !verifyBeforeReply && !coverage) appendReply(delta);
           },
           signal, undefined, { interactive, localReply, onFirstResponse: markModel, onLocalStage,
             requiredQuote: quoteContext,
@@ -3185,8 +3198,8 @@ ${session.rollingSummary}` });
               }
             }
             if (answeringRead && verifiedLineValue && !scheduledCheck && !assistantMsg.content.trim()) {
-              appendReply(verifiedLineValue);
-              streamRes = reviewWithoutModel('');
+              if (!coverage) appendReply(verifiedLineValue);
+              streamRes = { ...reviewWithoutModel(''), content: coverage ? verifiedLineValue : '' };
             } else {
               streamRes = scheduledCheck ? reviewWithoutModel('') : await requestWithRecovery();
             }
@@ -3245,6 +3258,13 @@ ${session.rollingSummary}` });
           if (streamRes.toolCalls.length) assistantMsg.content = assistantMsg.content.slice(0, draftStart);
           if (recoverySurface) {
             pauseForObservation();
+            break;
+          }
+          const stale = coverage?.stale(turnSources);
+          if (stale?.length) {
+            assistantMsg.content = '读取后文件发生变化或已无法访问，请重新核对：' + stale.join('、');
+            assistantMsg.runStatus = 'needs_verification';
+            this.onPresenceChange({ phase: 'needs_verification', statusText: '文件已变化', sessionId: session.id });
             break;
           }
           if (lookupMissing.length) {
@@ -3597,7 +3617,7 @@ ${session.rollingSummary}` });
           const status = !verify ? 'answered' : !passed ? 'needs_verification' :
             passed === results.length ? 'completed' : 'partially_completed';
           assistantMsg.runStatus = status;
-          if (verifyBeforeReply && (status === 'completed' || status === 'answered') && !streamRes.toolCalls.length && streamRes.content) {
+          if ((verifyBeforeReply || coverage) && (status === 'completed' || status === 'answered') && !streamRes.toolCalls.length && streamRes.content) {
             assistantMsg.content += streamRes.content;
             assistantMsg.firstTokenMs ??= Date.now() - assistantMsg.createdAt;
           }
@@ -3747,7 +3767,7 @@ ${session.rollingSummary}` });
           !handoffOrigin &&
           !batchRecovery &&
           !pendingContent &&
-          !sourceReadTools &&
+          !coverage && !sourceReadTools &&
           !repairTools &&
           !checkpoint.workflow &&
           !restricted &&
@@ -3917,6 +3937,8 @@ ${session.rollingSummary}` });
                 (tc.name === 'verify_project' && (parsedArgs.action !== 'verify' || parsedArgs.customCommand !== undefined)))) {
               throw new Error('批注任务只允许核对文件、按要求编辑和运行标准项目检查。');
             }
+            if (coverage && tc.name !== 'read_file') throw Error('本次只允许读取用户指定的文件。');
+            if (coverage && !inputProblem) coverage.assertTarget(parsedArgs.path);
             pendingContent?.verify(tc.name, parsedArgs.path, session.currentCwd || session.workspaceDir);
             if (!restricted && !planModeActive) {
               const preHook = await runLifecycleHooks({
@@ -3942,6 +3964,7 @@ ${session.rollingSummary}` });
                 callEntry.args = commandDisplayArgs(tc.name, parsedArgs);
               }
             }
+            if (coverage && !inputProblem) coverage.assertTarget(parsedArgs.path);
             if (sourceReadTools && (!sourceReadTools.has(requested.name) || mutating)) {
               throw new Error('当前先读取指定来源。后续步骤会根据这次读取结果重新规划。');
             }
@@ -4638,8 +4661,8 @@ ${session.rollingSummary}` });
                   if (assistantMsg.assistedExecution) this.onSessionUpdate(session!);
                   return this.liveCommands!.begin(commandTarget, command, escalated, checkKind);
                 }),
-                readSource: (file) => turnSources.read(file),
-                lineLookup: initialReadTools && round === 1 && tc.name === 'read_file' && !steering.applied.length
+                readSource: (file) => coverage ? coverage.read(file, turnSources) : turnSources.read(file),
+                lineLookup: (coverage || initialReadTools && round === 1) && tc.name === 'read_file' && !steering.applied.length
                   ? parseLineLookup(original.content, session!.currentCwd || session!.workspaceDir) : undefined,
                 collectTerminalDetail: Boolean(this.store.terminalDetails && !restricted),
                 onTerminalLog: (log, detail) => {
@@ -4859,6 +4882,7 @@ ${session.rollingSummary}` });
                 }
               }
               if (tc.name === 'read_file' && callEntry.status === 'done' && callEntry.result === out.text) {
+                if (coverage?.record(out.data)) retriedIntentRead = false;
                 verifiedLineValue = out.verifiedLineValue;
               }
               const refreshed = await observation.record(tc.name, parsedArgs, out, operationCwd, observedFile);
@@ -5159,7 +5183,7 @@ ${session.rollingSummary}` });
       steering.close();
       onLocalStage(undefined);
       clearTimeout(replyTimer);
-      if (!industry && !restricted && !session.tabHandoffOrigin && settings.ai.harnessLearningEnabled !== false &&
+      if (!industry && !comparison && !restricted && !session.tabHandoffOrigin && settings.ai.harnessLearningEnabled !== false &&
           settings.ai.harnessFailureLearningEnabled !== false) {
         this.failureLearning?.observe(session.workspaceDir, inferTaskIntent(steering.prompt(original.content), Boolean(original.attachments?.length)), assistantMsg);
       }

@@ -51,7 +51,105 @@ function excerptFixture(lines, path) {
   return { range, text, matches };
 }
 
+async function verifyNamedSources({ workbench, begin, step, fixture }) {
+  const dir = 'paired-' + randomUUID().slice(0, 8);
+  const left = dir + '/east/status.txt';
+  const right = dir + '/west/status.txt';
+  for (const [file, value] of [
+    [left, '0029'],
+    [right, '5923']
+  ]) {
+    const target = path.join(workbench.workspace, file);
+    await mkdir(path.dirname(target), { recursive: true });
+    await writeFile(target, '工单\n物料编码 ' + value + '\n', { flag: 'wx' });
+  }
+  await begin([]);
+  const before = fixture.counts();
+  const answer = await sendFromComposer(
+    workbench,
+    '请查看 ' + left + ' 和 ' + right + '，比较物料编码。',
+    'auto'
+  );
+  const after = fixture.counts();
+  if (
+    answer.status !== 'answered' ||
+    !answer.content.includes('文本值不同') ||
+    answer.calls.length !== 2 ||
+    !answer.calls.every((call) => call.name === 'read_file' && call.status === 'done') ||
+    after.apiRequests !== before.apiRequests ||
+    after.liveRequests !== before.liveRequests
+  ) {
+    throw Error('local_comparison_failed');
+  }
+  const selector = '.chat-scroll [data-message-id="' + answer.replyId + '"] .md-content button.source-link';
+  for (const [index, file, value] of [
+    [0, left, '0029'],
+    [1, right, '5923']
+  ]) {
+    await poll(
+      () =>
+        workbench.evaluate(`(() => {
+      const links = document.querySelectorAll(${literal(selector)});
+      if (links.length !== 2 || !links[${index}].closest('li')?.textContent.includes(${literal(value)})) return false;
+      links[${index}].click();
+      return true;
+    })()`),
+      6000,
+      'comparison_source_link_missing'
+    );
+    await poll(
+      () =>
+        workbench.evaluate(`(() => {
+      const modal = document.querySelector('${dialog}');
+      const row = modal?.querySelector('.source-lines .source-line[data-highlighted="true"]');
+      if (!modal?.querySelector('.source-path')?.textContent.includes(${literal(file)}) ||
+          row?.dataset.line !== '2' || row.querySelector('code')?.textContent !== ${literal('物料编码 ' + value)}) return false;
+      modal.querySelector('.source-close').click();
+      return true;
+    })()`),
+      6000,
+      'comparison_source_binding_incorrect'
+    );
+    await poll(
+      () => workbench.evaluate(`!document.querySelector('${dialog}')`),
+      5000,
+      'comparison_source_not_closed'
+    );
+  }
+  const guess = '两份工单完全一致。';
+  const final = '两份工单的编码分别是 0029 和 5923。';
+  let receivedBoth = false;
+  await begin([
+    step('read_file', { path: left }),
+    { text: guess },
+    step('read_file', { path: right }),
+    {
+      text: final,
+      inspectMessages(messages) {
+        const reads = messages.filter((message) => message.role === 'tool');
+        receivedBoth =
+          reads.length === 2 && reads[0].content.includes('0029') && reads[1].content.includes('5923');
+      }
+    }
+  ]);
+  const repaired = await sendFromComposer(
+    workbench,
+    '请读取 ' + left + ' 和 ' + right + '，总结两份工单的差异。',
+    'auto'
+  );
+  if (
+    !receivedBoth ||
+    repaired.status !== 'answered' ||
+    repaired.content !== final ||
+    repaired.calls.length !== 2
+  ) {
+    throw Error('incomplete_source_repair_failed');
+  }
+  return { localComparisonLinked: true, missingSourceRepaired: true };
+}
+
 async function verifySourceReferences({ workbench, begin, step, fixture, restart, timeoutMs }) {
+  const named = await verifyNamedSources({ workbench, begin, step, fixture });
   const dir = 'src-' + randomUUID().slice(0, 8);
   const entry = dir + '/入口 定义.ts';
   const helper = dir + '/helper.ts';
@@ -159,7 +257,7 @@ async function verifySourceReferences({ workbench, begin, step, fixture, restart
   ) {
     throw new Error('source_reference_binding_invalid');
   }
-  const evidence = { readVerified };
+  const evidence = { readVerified, ...named };
   evidence.untrustedInert = await wait(
     `(() => {
       const text = document.querySelector(${literal(root)});
@@ -403,4 +501,4 @@ async function verifySourceReferences({ workbench, begin, step, fixture, restart
   return { status: 'source_references_verified', evidence };
 }
 
-module.exports = { verifySourceReferences };
+module.exports = { verifySourceReferences, verifyNamedSources };

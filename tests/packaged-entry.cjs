@@ -566,6 +566,8 @@ test('packaged release requires evidence of an exact archive jump and one submis
   const blocks = cases.find((row) => row.id === 'workbench-change-blocks').evidence;
   const sources = cases.find((row) => row.id === 'workbench-sources').evidence;
   for (const key of [
+    'localComparisonLinked',
+    'missingSourceRepaired',
     'readVerified',
     'untrustedInert',
     'markdownLocated',

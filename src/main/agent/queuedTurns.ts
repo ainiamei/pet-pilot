@@ -6,6 +6,7 @@ import type { QueueChange, QueuedTurn } from '../../shared/turnQueue';
 import type { AgentSession } from '../../shared/types';
 import type { StoredTask, TaskInput } from './durableTasks';
 import { notesForTurn } from './presentationNotes';
+import { namedSources } from './namedSources';
 import { industryRequest } from '../manufacturing/intent';
 import { cadRequest } from '../cad/cadIntent';
 import { isWordRequest } from './wordRequest';
@@ -77,6 +78,15 @@ export function chatMode(input: Omit<TaskInput, 'sessionId'>, session?: AgentSes
   const standalone = !input.imChoice && !input.sourcePlanId && !input.research;
   if (input.attachments?.length) {
     return standalone && !session?.checkpoint && delimitedImageLookup(input) ? 'chat' : mode;
+  }
+  if (
+    standalone &&
+    !session?.checkpoint &&
+    !input.sourceQuotes?.length &&
+    !input.mentionPin &&
+    namedSources(input.prompt)
+  ) {
+    return mode;
   }
   if (
     (standalone && isLiteralQuestion(input)) ||

@@ -25,6 +25,7 @@ buildSync({
   stdin: {
     contents: "export { outlineDocuments } from './src/main/agent/presentationOutline'; " +
       "export { BUILTIN_TOOL_SPECS } from './src/main/agent/tools/builtinTools'; " +
+      "export { namedSources } from './src/main/agent/namedSources'; " +
       "export { Harness2Learning } from './src/main/agent/harness2Learning'; " +
       "export { prepareTrials } from './src/main/agent/harness2Repairs'; " +
       "export { HarnessFeedback } from './src/main/agent/harness2Feedback'; " +
@@ -171,14 +172,21 @@ test('1. a line lookup declines competing values, labels, files, incomplete evid
     ['第一行', { path: other }],
     ['第二行加一', { path: file }]
   ]) {
-    const mock = orchestrate(browser, [[['read_file', args]], '需要进一步核对。']);
+    const mock = orchestrate(browser, [[['read_file', args]], '需要进一步核对。', '1879']);
     mock.orchestrator.modelRouter.usesBundledText = () => true;
     const answer = (await mock.run('auto', '请读取本地文件 ' + file + ' ' + question + '，只答四位数。')).messages.at(-1);
-    assert.equal(answer.content, '需要进一步核对。', question);
+    if (args.path === other || args.endLine === 1) {
+      assert.equal(answer.runStatus, 'needs_verification', answer.content);
+      if (args.path === other) assert.equal(answer.toolCalls[0].status, 'error');
+      else assert.match(answer.content, /第 2 行/);
+      assert.doesNotMatch(answer.content, /1879/);
+    } else assert.equal(answer.content, '需要进一步核对。', question);
   }
 });
 
-test('1. local lookup keeps the source window for one answer and expands on failure or a further step', async ({ browser }) => {
+require('./named-sources.cjs')({ test, scratch, orchestrate, ...require(bundle) });
+
+test('1. an unscoped local lookup keeps the source window for one answer and expands on failure or a further step', async ({ browser }) => {
   const name = 'windowed-source.txt';
   fs.writeFileSync(path.join(scratch, name), 'A-471\nB-582');
   for (const profile of ['local', 'failed', 'remote']) {
@@ -199,7 +207,7 @@ test('1. local lookup keeps the source window for one answer and expands on fail
       }
     ]);
     mock.orchestrator.modelRouter.usesBundledText = () => profile !== 'remote';
-    const answer = (await mock.run('auto', '本地文件 ' + name + ' 第二行的编号是多少？')).messages.at(-1);
+    const answer = (await mock.run('auto', '请查找本地文件 ' + name + ' 第二行的编号是多少？')).messages.at(-1);
     assert.equal(answer.runStatus, 'answered', answer.content);
     assert.equal(seen.length, 3);
     assert.ok(seen[0].tools.some((tool) => tool.function.name === 'read_file'));
