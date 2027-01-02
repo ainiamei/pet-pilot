@@ -1216,7 +1216,61 @@ async function verifyInlineFigures(workbench, read, timeoutMs) {
   );
   if (!delivered(updated)) throw Error('presentation_pdf_correction');
   const afterPrint = await readback(await read(updated.artifacts[0]), 'barChart', true);
+  const converted = await continuePresentation(
+    workbench,
+    updated,
+    '换成折线图，同时导出一份 PDF。',
+    timeoutMs
+  );
+  if (
+    !localExport(converted, 'export_office_document,office_file,office_file') ||
+    converted.artifacts.length !== 2
+  )
+    throw Error('presentation_pdf_reflow');
+  const line = await readback(await read(converted.artifacts[0]), 'lineChart', true);
+  const start = await sendFromComposer(workbench, '帮我做一份 PPT。', 'auto');
+  const format = await continuePresentation(workbench, start, '用商务蓝，做成 5 页。', timeoutMs);
+  const count = await continuePresentation(
+    workbench,
+    format,
+    '改成 4 页，听众是新同事，同时导出一份 PDF。',
+    timeoutMs
+  );
+  const draft = await continuePresentation(workbench, count, '主题是时间管理。', timeoutMs);
+  if (draft.status !== 'completed' || draft.artifacts.length !== 2) throw Error('presentation_brief_format');
+  const before = await read(draft.artifacts[0]);
+  const beforePrint = await read(draft.artifacts[1]);
+  const title = '任务优先级与安排';
+  const edit = await continuePresentation(
+    workbench,
+    draft,
+    '把第 2 页标题改为「' + title + '」，再导出 PDF。',
+    timeoutMs
+  );
+  if (!localExport(edit, 'office_file,office_file,office_file,office_file') || edit.artifacts.length !== 2)
+    throw Error('presentation_brief_edit');
+  const after = await contents(await read(edit.artifacts[0]));
+  const editedPrint = await read(edit.artifacts[1]);
   return {
+    briefChoiceRetention:
+      [start, format, count].every(
+        (r) =>
+          r.status === 'answered' &&
+          !r.calls.length &&
+          !r.bundled &&
+          !r.artifacts.length &&
+          r.content.includes('主题')
+      ) && ['商务蓝', '4 页', '新同事', 'PDF'].every((term) => count.content.includes(term)),
+    briefDualDelivery:
+      draft.bundled && !draft.checkpoint && (await contents(before)).length === 4 && validPdf(beforePrint),
+    briefDualRevision:
+      after.length === 4 &&
+      after[1].paragraphs[0] === title &&
+      validPdf(editedPrint) &&
+      !editedPrint.equals(beforePrint) &&
+      before.equals(await read(draft.artifacts[0])) &&
+      beforePrint.equals(await read(draft.artifacts[1])),
+    chartDualRevision: line.accurate && line.editable && validPdf(await read(converted.artifacts[1])),
     slidePdfPair: paired.editable && paired.accurate && validPdf(rendered),
     slidePdfFollowUp: copy.artifacts[0] !== print && validPdf(await read(copy.artifacts[0])),
     slidePdfRevision:

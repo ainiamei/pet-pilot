@@ -1114,6 +1114,156 @@ module.exports = ({
     for (const [i, section] of sections.entries())
       assert.deepEqual(slides[i + 1].paragraphs.slice(0, -1), section);
   });
+  test('6. multi-turn deck keeps page, style and file requirements across short replies and a reload', async ({
+    browser
+  }) => {
+    const workspace = folder();
+    const task = orchestrate(browser, [], { workspace });
+    for (const request of [
+      '帮我写一个 PPT',
+      '用商务蓝，做成 5 页',
+      '改成 6 页，每页附演讲者备注，另外给我一份 PDF。'
+    ]) {
+      const reply = (await task.run('auto', request)).messages.at(-1);
+      assert.equal(reply.runStatus, 'answered', reply.content);
+      assert.match(reply.content, /主题/u);
+      assert.equal(reply.toolCalls?.length ?? 0, 0);
+      assert.deepEqual(fs.readdirSync(workspace), []);
+    }
+    const session = JSON.parse(JSON.stringify(task.session));
+    assert.match(session.messages.at(-1).content, /商务蓝/);
+    assert.match(session.messages.at(-1).content, /6 页/);
+    assert.match(session.messages.at(-1).content, /PDF/);
+    const restored = orchestrate(browser, [draft()], { session });
+    const answer = (await restored.run('auto', '主题是照片备份培训。')).messages.at(-1);
+    assert.equal(answer.runStatus, 'completed', answer.content);
+    assert.equal(answer.artifacts.length, 2);
+    const [file, pdf] = answer.artifacts;
+    const { slides } = await readPresentation(file, fs.readFileSync(file));
+    assert.equal(slides.length, 6);
+    assert.equal(slides[0].background, '#F8FAFF');
+    assert.match(slides[1].notes, /不可替代/);
+    assert.equal(fs.readFileSync(pdf, 'latin1').match(/\/Type\s*\/Page\b/g)?.length, 6);
+  });
+  test('6. multi-turn deck keeps requests for two formats in the initial request or the topic reply', async ({
+    browser
+  }) => {
+    for (const [start, details] of [
+      ['请帮我做一份 6 页的 PPT 和 PDF 两个版本。', '照片备份与恢复。'],
+      ['帮我做一份 PPT。', '照片备份与恢复，6 页，同时导出一份 PDF。']
+    ]) {
+      const task = orchestrate(browser, [draft()], { workspace: folder() });
+      const initial = (await task.run('auto', start)).messages.at(-1);
+      assert.equal(initial.runStatus, 'answered', initial.content);
+      assert.match(initial.content, /主题/);
+      const reply = (await task.run('auto', details)).messages.at(-1);
+      assert.equal(reply.runStatus, 'completed', reply.content);
+      assert.equal(reply.artifacts.length, 2, reply.content);
+      assert.equal(reply.slidePdf.sourceId, reply.id);
+    }
+  });
+  test('6. multi-turn deck allows withdrawing the PDF and notes while changing pages and audience', async ({
+    browser
+  }) => {
+    const original = '请做一份 5 页的 PPT，听众是新员工，附讲稿，同时导出 PDF。';
+    const task = orchestrate(
+      browser,
+      [
+        (messages, tools) => {
+          assert.equal(tools.length, 0);
+          const brief = messages.at(-1).content;
+          assert.match(brief, /摄影师/);
+          assert.doesNotMatch(brief, /听众是新员工/);
+          return draft();
+        }
+      ],
+      { workspace: folder() }
+    );
+    const run = async (prompt) => (await task.run('auto', prompt)).messages.at(-1);
+    const question = await run(original);
+    assert.match(question.content, /主题.*5 页.*新员工.*讲稿.*PDF/);
+    const revised = await run('只要 PPT，去掉讲稿，改为 6 页，听众改成摄影师。');
+    assert.match(revised.content, /6 页.*摄影师/);
+    assert.doesNotMatch(revised.content, /新员工|PDF/);
+    const answer = await run('照片备份与恢复');
+    assert.equal(answer.runStatus, 'completed', answer.content);
+    assert.equal(answer.artifacts.length, 1);
+    const [file] = answer.artifacts;
+    const { slides } = await readPresentation(file, fs.readFileSync(file));
+    assert.equal(slides.length, 6);
+    assert(slides.every((slide) => !slide.notes.trim()));
+  });
+  test('6. multi-turn deck cannot bridge unrelated questions, changed message links or a fresh request', async ({
+    browser
+  }) => {
+    const job = orchestrate(browser, [], { workspace: folder() });
+    await job.run('auto', '做一个 PPT，同时导出一份 PDF');
+    await job.run('auto', '做成五页，用商务蓝。');
+    const chain = job.session.messages;
+    for (const choice of [
+      '停止',
+      '不用做了',
+      '去掉备注，发给同事',
+      '把截图给我',
+      '同事怎么导出 PDF？',
+      '做成 3 页，改成 8 页',
+      '主题是产品介绍，做成 7 页，再发给张三。'
+    ])
+      assert.equal(presentationBrief(chain, choice), undefined, choice);
+    for (let i = 0; i < 4; i++) {
+      const snapshot = structuredClone(chain);
+      snapshot[i].inherited = true;
+      assert.equal(presentationBrief(snapshot, '照片备份'), undefined);
+    }
+    const next = await job.run('auto', '帮我写个PPT');
+    const reset = presentationBrief(next.messages, '照片备份');
+    assert.doesNotMatch(reset.prompt, /商务蓝|PDF|5 页/);
+    assert.equal(
+      presentationBrief([...chain, { role: 'assistant', content: '其他回复', id: 'other' }], '照片备份'),
+      undefined
+    );
+  });
+  test('6. multi-turn deck resumes the bound PDF only, and refuses replay after a prior choice changed', async ({
+    browser
+  }) => {
+    const { app } = require('electron');
+    const task = orchestrate(browser, [draft()], { workspace: folder() });
+    await task.run('auto', '帮我做一份 PPT，同时导出一份 PDF。');
+    await task.run('auto', '改成 6 页，用商务蓝。');
+    const failPrint = (_event, win) => {
+      win.webContents.printToPDF = async () => Buffer.from('bad print');
+    };
+    app.once('browser-window-created', failPrint);
+    let partial;
+    try {
+      partial = (await task.run('auto', '照片备份培训')).messages.at(-1);
+    } finally {
+      app.removeListener('browser-window-created', failPrint);
+    }
+    assert.equal(partial.runStatus, 'partially_completed', partial.content);
+    const [original] = partial.artifacts;
+    const bytes = fs.readFileSync(original);
+    const stale = JSON.parse(JSON.stringify(task.session));
+    stale.messages[2].content = '改成 4 页，用商务蓝。';
+    const rejected = (
+      await orchestrate(browser, [], { session: stale }).orchestrator.resumeTask(stale.id, partial.id)
+    ).messages.at(-1);
+    assert.notEqual(rejected.runStatus, 'completed');
+    assert(!rejected.artifacts?.length);
+    const fresh = JSON.parse(JSON.stringify(task.session));
+    const result = (
+      await orchestrate(browser, [], { session: fresh }).orchestrator.resumeTask(fresh.id, partial.id)
+    ).messages.at(-1);
+    assert.equal(result.runStatus, 'completed', result.content);
+    assert.equal(result.artifacts.length, 1);
+    assert.match(result.artifacts[0], /\.pdf$/iu);
+    assert.equal(fs.readFileSync(result.artifacts[0], 'latin1').match(/\/Type\s*\/Page\b/g)?.length, 6);
+    assert.deepEqual(
+      result.toolCalls.map((c) => c.args.action),
+      ['inspect', 'audit']
+    );
+    assert.deepEqual(fs.readFileSync(original), bytes);
+  });
   test('6. style without a topic is remembered across clarification, never used as a subject', async ({
     browser
   }) => {

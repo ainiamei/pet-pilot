@@ -63,6 +63,50 @@ module.exports = ({
     assert.deepEqual(fs.readFileSync(ppt), original);
     await inspectCharts(await run('把华南的销售额改为 105 万元。'));
   });
+  test('6. multi-turn deck applies requested PDF to the revised page and data, preserving edit history', async ({
+    browser
+  }) => {
+    const task = orchestrate(browser, [], { workspace: folder() });
+    const run = async (p) => (await task.run('auto', p)).messages.at(-1);
+    const initial = await run(figuresRequest);
+    await inspectCharts(initial);
+    const saved = fs.readFileSync(initial.artifacts[0]);
+    for (const command of [
+      '把华南的销售额从85万元改成105万元，同时导出一份 PDF。',
+      '把第 2 页标题改为「各区域表现」，再导出 PDF。'
+    ]) {
+      const revised = await run(command);
+      assert.equal(revised.runStatus, 'completed', revised.content);
+      assert.equal(revised.artifacts.length, 2, revised.content);
+      assert.equal(revised.slidePdf.sourceId, revised.id);
+      const [file, pdf] = revised.artifacts;
+      pdfBytes(pdf, 4);
+      const result = await readPresentation(file, fs.readFileSync(file));
+      assert.deepEqual(result.slides[2].chart.values, [120, 105, 95]);
+      if (command.includes('标题')) assert(result.slides[1].paragraphs.includes('各区域表现'));
+      assert.deepEqual(fs.readFileSync(initial.artifacts[0]), saved);
+    }
+    const next = await inspectCharts(await run('把华北的销售额从95万元改成92万元。'));
+    assert.deepEqual(next.slides[2].chart.values, [120, 105, 92]);
+    assert(next.slides[1].paragraphs.includes('各区域表现'));
+  });
+  test('6. multi-turn deck stops a stale numerical headline or ranking before either file is written', async ({
+    browser
+  }) => {
+    for (const title of ['销售额合计 900万元', '华东最高的业绩表现', '华东排名第一的销售分析']) {
+      const workspace = folder();
+      const task = orchestrate(browser, [], { workspace });
+      const run = async (p) => (await task.run('auto', p)).messages.at(-1);
+      await inspectCharts(await run(figuresRequest));
+      await inspectCharts(await run('把第2页标题改为「' + title + '」。'));
+      const before = fs.readdirSync(workspace);
+      const conflict = await run('把华南的销售额从85万元改成230万元，同时导出一份 PDF。');
+      assert.equal(conflict.runStatus, 'answered', conflict.content);
+      assert.match(conflict.content, /冲突/);
+      assert(!conflict.artifacts?.length);
+      assert.deepEqual(fs.readdirSync(workspace), before);
+    }
+  });
   const ask = async (task, file, prompt) =>
     (
       await task.orchestrator.sendMessage({

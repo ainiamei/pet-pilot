@@ -14,7 +14,7 @@ import { designChange, designNames, paletteFor } from '../export/presentationDes
 import { planRestyle, prepareDiagram } from '../export/presentationRestyle';
 import { type OfficePatchGuard, readPresentation } from '../office/officeFile';
 import { attachedPresentation, presentationSnapshot } from '../office/presentationFiles';
-import { pdfFor, singleDeck } from './presentationPdf';
+import { companionPrompt, pdfFor, singleDeck } from './presentationPdf';
 import { captureFileVersion, matchesFileVersion } from '../store/fileVersionGuard';
 import {
   pageCount,
@@ -51,6 +51,7 @@ interface ExactChange {
   instruction: Exclude<Change, { kind: 'rewrite' }>;
 }
 interface Selection {
+  withPdf?: boolean;
   clarification?: { requestId: string; binding: string; replies: string[] };
   inferTablePage?: boolean;
   sameTable?: StructureEdit[];
@@ -245,6 +246,7 @@ export function presentationFollowUp(session: AgentSession, prompt: string): Sli
   if ('error' in continuation) return continuation;
   const { request, start, binding, replies } = continuation;
   const original = request.originalPrompt ?? request.content;
+  const edit = request.attachments?.length ? undefined : companionPrompt(original, true);
   let selection: SlideRequest | undefined;
   if (request.attachments?.length) {
     // The original version must survive the question. Do not pin fresh bytes on reply.
@@ -253,10 +255,10 @@ export function presentationFollowUp(session: AgentSession, prompt: string): Sli
     );
     const command = source && attachmentCommand(original, source.file);
     if (source && command) selection = { ...command, slide: command.slide ?? 1, source };
-  } else selection = deliveredCommand(session.messages.slice(0, start), original);
+  } else selection = deliveredCommand(session.messages.slice(0, start), edit ?? original);
   if (!selection || 'error' in selection || slideBinding(original, selection.source) !== binding)
     return { error: '上次选择的原稿或指令已变化，请重新指定要修改的内容。' };
-  return { ...selection, clarification: { requestId: request.id, binding, replies } };
+  return { ...selection, withPdf: !!edit, clarification: { requestId: request.id, binding, replies } };
 }
 
 function deliveredCommand(messages: AgentSession['messages'], prompt: string): SlideRequest | undefined {

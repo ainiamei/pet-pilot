@@ -8,12 +8,12 @@ import { assertTaskPath } from './taskPath';
 
 // Only a positive, standalone output clause in the instruction may request
 // a companion. Never interpret a line of a pasted document as a command.
-export function companionPrompt(prompt: string) {
+export function companionPrompt(prompt: string, implicitDeck = false) {
   if (prompt.length > 120000) return;
   const head = prompt.split(/\r?\n/u, 1)[0];
   if (
     head.length > 1800 ||
-    !/(?:pptx?|幻灯片|演示文稿|powerpoint)/iu.test(head) ||
+    (!implicitDeck && !/(?:pptx?|幻灯片|演示文稿|powerpoint)/iu.test(head)) ||
     (head.match(/pdf/giu)?.length ?? 0) !== 1 ||
     /(?:不要|别再|不用|无需|禁止|不需要|如果|或者|还是|能否|可否|是否|[?？\t|]|[“「《][^”」》]*pdf)/iu.test(
       head
@@ -21,18 +21,21 @@ export function companionPrompt(prompt: string) {
   )
     return;
   const clause =
-    /(?:^|[，,。；;！!]\s*|(?=同时|并且|并再|并导|并转|再导))(?:(?:同时|另外|并且|并|还要|再|也|请|顺便)\s*){0,3}(?:导出|转为|转成|输出|生成|附上|附带|提供|给我|交付|保存为|另存为|转)(?:成|为|一份|一个|一版|个|\s){0,7}PDF(?:\s*(?:版(?:本)?|文件|副本))?\s*(?=$|[，,。；;！!])/iu;
+    /(?:^|[，,。；;！!]\s*|(?=同时|并且|并再|并导|并转|再导))(?:(?:同时|另外|并且|并|还要|再|也|请|顺便)\s*){0,3}(?:导出|转为|转成|输出|生成|附上|附带|提供|给我|交付|保存为|另存为|转|也要|还要)(?:成|为|一份|一个|一版|个|\s){0,7}PDF(?:\s*(?:版(?:本)?|文件|副本))?\s*(?=$|[，,。；;！!])/iu;
   const formats =
     /(?<=(?:pptx?|powerpoint|演示文稿|幻灯片))\s*(?:和|与|及|、|\+)\s*PDF(?:\s*(?:(?:两|2)(?:种|个|套|份))?(?:格式|版本|文件))?\s*(?=$|[，,。；;！!])/iu;
   const match = clause.exec(head) ?? formats.exec(head);
-  if (
-    !match ||
-    match.index === 0 ||
-    !/(?:pptx?|幻灯片|演示文稿|powerpoint)/iu.test(head.slice(0, match.index))
-  )
-    return;
+  if (!match) return;
+  const prefix = head.slice(0, match.index);
+  if (!implicitDeck && !/(?:pptx?|幻灯片|演示文稿|powerpoint)/iu.test(prefix)) return;
+  // An edit without an explicit second delivery ("换成折线图，另存为 PDF")
+  // may request PDF alone. Leave that to the ordinary conversion workflow.
+  if (implicitDeck && prefix && !/(?:同时|另外|顺便|还要|并|再|也|附|及|和|与|、|\+)/u.test(match[0])) return;
+  // A literal edit target or a quoted heading can contain the same phrase.
+  if (/["“”「」《》]/u.test(prefix.replace(/"[^"]*"|“[^”]*”|「[^」]*」|《[^》]*》/gu, ''))) return;
   const rest = head.slice(match.index + match[0].length);
-  const instruction = head.slice(0, match.index).trimEnd() + rest;
+  if (!prefix && /[^，,。；;！!\s]/u.test(rest)) return;
+  const instruction = prefix ? prefix.trimEnd() + rest : '';
   return instruction + prompt.slice(head.length);
 }
 

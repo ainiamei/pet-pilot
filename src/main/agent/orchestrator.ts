@@ -965,25 +965,27 @@ export class AgentOrchestrator {
       !quoted && !params.attachments?.length && !imageRequest && !imagePreview && !searchRequest &&
       (mode === 'auto' || mode === 'computer_use') && !planModeActive;
     const mayEditDeck = localDeck && !session.checkpoint;
+    const brief = mayEditDeck ? presentationBrief(session.messages, params.prompt) : undefined;
     const pdfSource = localDeck && (!session.checkpoint || session.checkpoint.pendingSlidePdf?.sourceId === session.messages.at(-1)?.id) &&
       requestsSlidePdf(params.prompt) ? latestDeck(session.messages) : undefined;
     // In a generated chart deck, a data correction targets the source series, not a text cell on the slide.
-    const chartChange = !pdfSource && mayEditDeck ? chartFollowUp(session, params.prompt) : undefined;
+    const pairedEdit = !pdfSource && mayEditDeck ? companionPrompt(params.prompt, true) : undefined;
+    const chartChange = !brief && !pdfSource && mayEditDeck ? chartFollowUp(session, pairedEdit ?? params.prompt) : undefined;
     const readChart = !chartChange && simpleRead && !params.remote && !session.tabHandoffOrigin &&
       !session.checkpoint && !planModeActive && !quoted && !imageRequest && !imagePreview && !searchRequest &&
       (mode === 'auto' || mode === 'chat' || mode === 'computer_use')
       ? attachmentQuestion(session, params.prompt, params.attachments) ??
         (!params.attachments?.length ? chartQuestion(session, params.prompt) : undefined)
       : undefined;
-    const followUp = !pdfSource && !notes && !readChart && !chartChange && simpleRead && !params.remote && !session.tabHandoffOrigin && !quoted &&
+    const followUp = !brief && !pdfSource && !notes && !readChart && !chartChange && simpleRead && !params.remote && !session.tabHandoffOrigin && !quoted &&
       !imageRequest && !imagePreview && !searchRequest && (mode === 'auto' || mode === 'computer_use' || mode === 'chat')
       ? params.attachments?.length
         ? presentationAttachment(params.prompt, params.attachments, userMessageId, mode !== 'chat' && !session.checkpoint)
-        : presentationFollowUp(session, params.prompt)
+        : presentationFollowUp(session, pairedEdit ?? params.prompt)
       : undefined;
-    const slides = followUp && ('error' in followUp || followUp.instruction.kind === 'preview' ||
+    const slides = followUp && !('instruction' in followUp && followUp.instruction.kind === 'preview' && pairedEdit) &&
+      ('error' in followUp || followUp.instruction.kind === 'preview' ||
       (mode !== 'chat' && !session.checkpoint)) ? followUp : undefined;
-    const brief = mayEditDeck && !slides && !chartChange ? presentationBrief(session.messages, params.prompt) : undefined;
     const literalQuestion = simpleRead && !params.attachments?.length && isLiteralQuestion(params, resolveTyped);
     const lookup = simpleRead && !session.checkpoint && !session.tabHandoffOrigin &&
       (mode === 'auto' || mode === 'chat' || mode === 'safe_code') ? delimitedImageLookup(params, resolveTyped) : undefined;
@@ -1064,7 +1066,8 @@ export class AgentOrchestrator {
     const turnSources = new TurnSources(session.workspaceDir);
     const sourceMessage = previous ?? userMsg;
     const instruction = previous && !previous.inputContext?.generated
-      ? notesForTurn({ ...previous, prompt: previous.content, mode: previous.executionMode })?.command
+      ? notesForTurn({ ...previous, prompt: previous.content, mode: previous.executionMode })?.command ??
+        (resume?.pendingSlidePdf ? presentationBrief(session.messages.slice(0, session.messages.indexOf(previous)), previous.content)?.prompt : undefined)
       : notes?.command ?? brief?.prompt;
     const original = instruction ? { ...sourceMessage, content: instruction } : sourceMessage;
     // Revalidate after queueing and on resume, before clearing the previous checkpoint,
@@ -2169,11 +2172,15 @@ export class AgentOrchestrator {
         ? chartChange ? (allowedTools.has('read_file') ? chartChange() : undefined)
           : presentationRequest(companion ?? (notes ? message : original.content),
               companion ? { ...requirements, minimumOutputs: 1 } : requirements, original.attachments, previousReply, currentReply) : undefined;
-      let pair = !!companion && !!deckRequest;
-      if (pair && deckRequest) {
+      let pair = (!!companion && !!deckRequest) || (!!pairedEdit && !!(slides || chartChange)) ||
+        !!(slides && 'source' in slides && slides.withPdf);
+      if (pair) {
+        if (!allowedTools.has('office_file') || requirements.outputs.length || requirements.minimumOutputs > 2 ||
+            requirements.effects.length || requirements.deliveries?.length || requirements.outputContent?.length)
+          throw Error('无法同时核对所有交付要求，请单独指定本轮的演示文稿和 PDF。');
         requirements.minimumOutputs = 2;
         // Keep the unabridged instruction for version checks on subsequent data edits.
-        if (deckRequest.sources?.chart) deckRequest.prompt = original.content;
+        if (deckRequest?.sources?.chart) deckRequest.prompt = original.content;
       }
       let pdf = pdfSource && !recheck && !reviewComments.editing && !initialChecks.length && allowedTools.has('office_file')
         ? new PresentationPdf(session, pdfSource.source, pdfSource.sourceId) : undefined;
@@ -2204,7 +2211,8 @@ export class AgentOrchestrator {
       let deck = slides && !('error' in slides) && !recheck && !reviewComments.editing && !planModeActive &&
           !initialChecks.length && allowedTools.has('office_file')
         ? new PresentationRevision(session, slides)
-        : deckRequest ? new PresentationTurn(deckRequest, brief?.topics) : undefined;
+        : deckRequest ? new PresentationTurn(deckRequest, brief?.topics, brief?.omitNotes) : undefined;
+      if (pair && !deck) throw Error('无法核对这份演示文稿和 PDF 的交付目标。');
       const toolHint = recheck ? '' : intentGuidance(intent, availableTools);
 
       const platformName =

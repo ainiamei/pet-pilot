@@ -126,6 +126,22 @@ function revisionPlan(deck: SlideDeck, draft: ChartDraft, prior?: number[]) {
   return { destination, order: order.every((n, i) => n === i + 1) ? undefined : order };
 }
 
+// The author may have replaced an auto-calculated headline with a section
+// label. Only carry that label across a change to numbers in the same
+// template, never a new metric, assertion, ranking or hand-edited amount.
+function sectionLabel(text: string) {
+  const label = text.normalize('NFKC').trim();
+  return (
+    /(?:概览|表现|明细|分布|趋势|对比|分析|复盘|结果|回顾|统计|情况|汇总|一览|概况|总览|详情|走势|\b(?:overview|breakdown|summary|results|review|performance|analysis))$/iu.test(
+      label
+    ) &&
+    !rewriteFacts(label).length &&
+    !/[\p{N}%<>≥≤一二两三四五六七八九十百千万亿]|[最第冠首末超赢输增减升降低涨跌亏盈领先]|落后|垫底|翻倍|突破|达标|\b(?:top|bottom|best|worst|up|down|highest|lowest|exceed\w*|leading|growth|loss|gain|record)\b/iu.test(
+      label
+    )
+  );
+}
+
 function merge(edit: ChartTextEdit, revised: string, fresh: string) {
   if (hash(revised) !== edit.revised) return;
   if (revised === fresh) return revised;
@@ -133,6 +149,7 @@ function merge(edit: ChartTextEdit, revised: string, fresh: string) {
   // A hand-edited amount or currency could contradict a linked chart even
   // when this request only changes its type. Titles are user-defined labels.
   if (edit.original === next.original && edit.paragraph === 1) return revised;
+  if (edit.paragraph === 1 && edit.template === next.template && sectionLabel(revised)) return revised;
   if (edit.numbers !== fingerprints(revised).numbers) return;
   if (edit.original === next.original) return revised;
   if (edit.template !== next.template) return;

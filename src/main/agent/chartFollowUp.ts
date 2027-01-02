@@ -205,7 +205,9 @@ export function chartFollowUp(session: AgentSession, prompt: string) {
     const history = (prior.corrections ?? []).map((ref) => {
       const turn = session.messages.find((m) => m.id === ref.messageId);
       const edit =
-        turn?.role === 'user' && !turn.inherited ? chartCorrection(chartCommand(turn.content)) : undefined;
+        turn?.role === 'user' && !turn.inherited
+          ? chartCorrection(chartCommand(companionPrompt(turn.content, true) ?? turn.content))
+          : undefined;
       if (!edit || edit.changes.length !== ref.addresses.length)
         throw Error('历史更正记录已变更，请重新提供数据。');
       return { edit, ref };

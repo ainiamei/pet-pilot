@@ -5,6 +5,7 @@ import type { ChatMessage, TaskRequirements, ToolCallEntry } from '../../shared/
 import { isOrdinaryChat } from './quickChat';
 import { practiceReview } from './presentationGrounding';
 import { speechRequest, writeSpeech } from './presentationSpeech';
+import { collectBrief, pageCount, pageMention, parseCount } from './presentationBrief';
 import { courseCommand, courseFormula, courseGuide, presentation, retainFormula } from './presentationCourse';
 import { hasPresentationFact, presentationFacts } from './presentationFacts';
 import { measurements, missingFigure, quantitativeClaims } from './rewriteIntegrity';
@@ -56,18 +57,7 @@ const forbid =
   /(?:别|禁止|不用|无需|不需要|不要|仅需|只要|只写|先给|暂不|如何|怎么|可以吗|能不能|是否|教程|建议一下|提示词|大纲|提纲|[?？]|\b(?:do not|don't|avoid|without|only|outline|how to|can I|explain)\b)/iu;
 const freshness =
   /(?:当前|前沿|最新|近期|最近|今年|今天|实时|联网|搜索|调研|引用|参考来源|\b(?:current|latest|recent|sources|today|up-to-date)\b)/iu;
-const pageMention = /(\d{1,3}|[一二三四五六七八九十两]{1,3})\s*(?:页|张(?:幻灯片|PPT)|[- ]?slides?\b)/giu;
-export function pageCount(prompt: string) {
-  const n = prompt.matchAll(pageMention).next().value?.[1];
-  return n ? parseCount(n) : undefined;
-}
-
-function parseCount(n: string) {
-  if (/^\d+$/.test(n)) return Number(n);
-  const digit = (s: string) => '零一二三四五六七八九'.indexOf(s.replace('两', '二'));
-  const [tens, ones] = n.split('十');
-  return ones === undefined ? digit(tens) : 10 * (tens ? digit(tens) : 1) + (ones ? digit(ones) : 0);
-}
+export { pageCount };
 
 function topicOf(prompt: string) {
   return (
@@ -188,9 +178,6 @@ export function verifiedPresentationSummary(reply: string, pages: number) {
     );
 }
 
-const emptyBrief =
-  /^(?:麻烦|请|可以)?(?:你)?(?:给我|帮我|替我)?(?:制作|写|做|创建|起草|生成|准备|设计)(?:一下)?(?:一?[个份套])?(?:[一二两三四五六七八九十\d]{1,3}页的?)?(?:可编辑的?)?(?:PPTX?|演示文稿|幻灯片|PowerPoint)(?:[,，]?(?:共)?[一二两三四五六七八九十\d]{1,3}页)?(?:[,，]?(?:附|带|加|包含)(?:上)?(?:演讲者?|讲者)?(?:备注|讲稿))?(?:吧|谢谢)?[！!。]?$/iu;
-
 /** A short topic may be followed by a content brief, without the words “主题是”.
  * Keep only short, explicit list items as visible coverage checks. A free-form
  * clause is still passed to the writer, but is not a literal text constraint.
@@ -221,67 +208,24 @@ function topicAgenda(title: string) {
   return { name, topics: items.length <= 10 ? [...new Set(items)] : [] };
 }
 
-// Match a design-only brief only if the rest is still a complete, topic-free
-// creation request. Never strip a word from the subject of an actual deck.
-function topicFreeRequest(text: string) {
-  text = speechRequest(text)?.body ?? text;
-  if (emptyBrief.test(text)) return { style: '' };
-  const theme =
-    /,?(?:请)?(?:采用|使用|配色用|用|要求|走)?((?:白底极简|极简白底|白底|纯白背景|极简|简约|商务蓝|蓝色商务|蓝白配色|暖色调?|暖色系|暖橙|科技|深色)(?:风格|风|配色)?)的?(?=PPTX?|PowerPoint|幻灯片|演示文稿|,|[。!]|$)/iu.exec(
-      text
-    );
-  if (!theme || theme[1] === '科技') return;
-  const rest = text.slice(0, theme.index) + text.slice(theme.index + theme[0].length);
-  if (emptyBrief.test(rest)) return { style: theme[1] };
-}
-
-/** Only consume the answer directly following our own local topic question.
- * Keep the user's actual reply in history, and bind the combined task to this turn. */
-export function presentationBrief(messages: readonly ChatMessage[], input: string) {
-  const compact = (value: string) => value.normalize('NFKC').replace(/\s/gu, '');
-  if (input.length > 400) return;
-  const text = compact(input);
-  const bare = topicFreeRequest(text);
-  if (bare) {
-    const count = pageCount(text);
-    if (count !== undefined && (count < 2 || count > 32)) return;
-    return {
-      question:
-        '这份 PPT 想讲什么主题？' +
-        (bare.style ? '已记下' + bare.style + '的要求。' : '') +
-        (count ? '我会按 ' + count + ' 页制作，含封面。' : '回复主题就可以，也可以加上听众和页数。')
-    };
-  }
-  const reply = messages.at(-1);
-  const first = messages.at(-2);
-  const initial =
-    first?.role === 'user' && first.content.length <= 400
-      ? topicFreeRequest(compact(first.content))
-      : undefined;
-  if (
-    !reply ||
-    reply.role !== 'assistant' ||
-    reply.runStatus !== 'answered' ||
-    reply.inherited ||
-    !first ||
-    first.role !== 'user' ||
-    first.inherited ||
-    reply.presentationTopicFor !== first.id ||
-    !initial ||
-    first.attachments?.length ||
-    first.inputContext?.generated
-  )
-    return;
+/** Only apply outstanding choices to the next explicit topic reply. */
+export function presentationBrief(
+  messages: readonly ChatMessage[],
+  input: string
+): { question?: string; prompt?: string; topics?: string[]; omitNotes?: boolean } | undefined {
+  const step = collectBrief(messages, input);
+  if (!step || 'question' in step) return step;
+  const { options, detail } = step;
+  const text = detail.replace(/\s/gu, '');
   if (
     presentation.test(text) ||
     freshness.test(text) ||
-    isOrdinaryChat(input) ||
+    isOrdinaryChat(detail) ||
     /[?？]|不要|取消|算了|不用|不做|不需要|暂停|停下|停止|换个|先不|稍后|等一下|谢谢|帮我|给我|先别|不想|发给|聊天|保存|另外|发消息|多少|什么|吗[。!！]?$|^(?:请|你|好的?|是的|可以|继续|行了|嗯|没问题|查|搜|换|写|编写|读|改写|跑|运行|执行|画|制作|生成|创建|删除|打开|播放|提醒|推荐|设置|总结|翻译|分析一下|解释一下|今天|明天|现在|天气|算一下|\/)/iu.test(
       text
     )
   )
     return;
-  const detail = input.trim().normalize('NFKC');
   const counts = detail.match(/[一二两三四五六七八九十\d]{1,3}\s*页/gu) ?? [];
   if (
     counts.length > 1 ||
@@ -307,22 +251,28 @@ export function presentationBrief(messages: readonly ChatMessage[], input: strin
     return;
   if (title.replace(/^(?:主题[为是叫:]?|关于|介绍|讲解)/u, '').replace(/[^\p{L}\p{N}]/gu, '').length < 2)
     return;
-  const count = pageCount(detail) ?? pageCount(first.content);
-  const notes =
-    /备注|讲稿|口播稿|逐字稿/u.test(first.content) && !/备注|讲稿|口播稿|逐字稿/u.test(subject)
-      ? speechRequest(first.content)
-        ? '，每页附讲稿'
-        : '，附演讲者备注'
-      : '';
+  const count = pageCount(detail) ?? options.count;
+  const notes = /备注|讲稿|口播稿|逐字稿/u.test(subject)
+    ? ''
+    : options.notes === 'script'
+      ? '，每页附讲稿'
+      : options.notes === 'notes'
+        ? '，附演讲者备注'
+        : '';
   const prompt =
     '制作一份' +
     (count ? ' ' + count + ' 页的' : '') +
-    (initial.style ? ' ' + initial.style : '') +
+    (options.style ? ' ' + options.style : '') +
     ' PPT，主题为' +
     subject.replace(/^主题(?:为|是|叫|[:：])\s*/u, '') +
+    (options.audience ? '，听众是' + options.audience : '') +
     notes;
   if (!standaloneRequest(prompt) || (count !== undefined && (count < 2 || count > 32))) return;
-  return { prompt, topics: agenda?.topics };
+  return {
+    prompt: prompt + (options.pdf ? '，同时导出一份 PDF' : ''),
+    topics: agenda?.topics,
+    omitNotes: options.notes === 'none'
+  };
 }
 
 export function presentationRequest(
@@ -1173,7 +1123,8 @@ export class PresentationTurn {
   private materialSummary = '';
   constructor(
     readonly request: Request,
-    private readonly topics: readonly string[] = []
+    private readonly topics: readonly string[] = [],
+    private readonly omitNotes = false
   ) {
     if (request.sources) this.documents = new PresentationSources(request.sources, request.prompt);
   }
@@ -1608,6 +1559,10 @@ export class PresentationTurn {
         if (!narration) return;
         coverNotes = narration.cover;
         this.materialSummary += '含封面开场白和逐页讲稿，可在演讲者备注中查看。';
+      }
+      if (this.omitNotes) {
+        coverNotes = undefined;
+        for (const slide of draft.slides) delete slide.notes;
       }
       progress('正在生成并回读 ' + this.pages + ' 页 PowerPoint…');
       const subtitle = bound.length
