@@ -8,6 +8,7 @@ import {ImportRevocations} from '../components/ImportRevocations';
 import { EngineeringGovernancePanel } from '../components/EngineeringGovernancePanel';
 import { OfflineModelDownloaderCard } from '../components/OfflineModelDownloaderCard';
 import { ModelProfilesBar } from '../components/ModelProfilesBar';
+import { HarnessSettings } from '../components/HarnessSettings';
 import { GrounderSettings } from '../components/GrounderSettings';
 import { ModelVersionSettings } from '../components/ModelVersionSettings';
 import { WorkbenchIcon } from '../WorkbenchIcon';
@@ -448,17 +449,13 @@ export default function SettingsTab({ model }: { model: WorkbenchState }) {
           </div>
         </div>
 
-        <label className="settings-hint">
-          <input type="checkbox" checked={settings.ai.harnessLearningEnabled !== false}
-            onChange={(event) => setSettings({ ...settings, ai: { ...settings.ai, harnessLearningEnabled: event.target.checked } })} />
-          {' '}从核验结果和误操作反馈中学习
-        </label>
-        <label className="settings-hint">
-          <input type="checkbox" checked={settings.ai.harnessFailureLearningEnabled === true}
-            disabled={settings.ai.harnessLearningEnabled === false}
-            onChange={(event) => setSettings({ ...settings, ai: { ...settings.ai, harnessFailureLearningEnabled: event.target.checked } })} />
-          {' '}在本机从失败的工具调用学习，关闭后停止应用这些规则
-        </label>
+        <HarnessSettings
+          enabled={settings.ai.harnessLearningEnabled !== false}
+          learnFailures={settings.ai.harnessFailureLearningEnabled === true}
+          onChange={(harnessLearningEnabled, harnessFailureLearningEnabled) => setSettings({
+            ...settings, ai: { ...settings.ai, harnessLearningEnabled, harnessFailureLearningEnabled }
+          })}
+        />
         <GrounderSettings config={settings.ai} onChange={(patch) => setSettings({ ...settings, ai: { ...settings.ai, ...patch } })} />
 
         <div className="grid-2" style={{ marginTop: 10 }}>

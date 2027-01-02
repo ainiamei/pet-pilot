@@ -25,6 +25,7 @@ async function pack() {
       directories: { output: path.join(releaseRoot, 'windows-x64-offline') },
       win: { extraResources: [extraResource] },
       afterPack: async ({ appOutDir }) => {
+        require('./intovo-harness.cjs').verifyWorker(path.join(appOutDir, 'resources', 'harness2'));
         const offline = path.join(appOutDir, 'resources', 'offline');
         if (dirOnly) {
           const source = path.join(resource.from, 'models');

@@ -24,6 +24,10 @@ for(const file of ['occt-import-js.js','occt-import-js.wasm']){
 buildSync({
   stdin: {
     contents: "export { outlineDocuments } from './src/main/agent/presentationOutline'; " +
+      "export { BUILTIN_TOOL_SPECS } from './src/main/agent/tools/builtinTools'; " +
+      "export { Harness2Learning } from './src/main/agent/harness2Learning'; " +
+      "export { Harness2Worker } from './src/main/agent/harness2Worker'; " +
+      "export { HarnessReplayGate } from './src/main/agent/harnessReplay'; " +
       "export { documentTurn } from './src/main/agent/documentTurn'; " +
       "export { readPdfBody } from './src/main/office/pdfDelivery'; " +
       "export { readOfficeBody } from './src/main/office/officeFile'; " +
@@ -3676,7 +3680,10 @@ server.listen(0, '127.0.0.1', async () => {
     browser = new SemanticBrowserEngine();
     const stages = process.argv.filter((arg) => /^(?:[1-9]|1[0-8])$/.test(arg));
     const measurements = [];
-    const selected = process.argv.includes('--live-presentation')
+    const selected = process.argv.includes('--harness2')
+      ? [{ name: 'Harness² offline policy learning', run: () =>
+          require('./harness2-runtime.cjs')({ browser, root, scratch, orchestrate, ...require(bundle) }) }]
+      : process.argv.includes('--live-presentation')
       ? [{ name: 'live. editable presentation with bundled inference', run: () =>
           require('./live-presentation.cjs')({ browser, root, scratch, orchestrate, ...require(bundle) }) }]
       : process.argv.includes('--live-quoted-repair')

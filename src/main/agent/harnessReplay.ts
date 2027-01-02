@@ -1,11 +1,12 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { mkdir, rename, rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
+import type { HarnessOptimizer, Selection } from './harness2Worker';
 import { ActionObservations, type ObservationSurface } from './actionObservations';
 import { compareHarnessReplay, probeHarnessReplay, replayPolicies, type HarnessReplayMetrics } from './harnessReplayFixtures';
 
 // Increment when the replay fixtures or dependencies that enforce this policy change.
-const version = 2;
+const version = 3;
 const policyDigest = createHash('sha256').update(ActionObservations.toString()).digest('hex');
 
 export type HarnessReplayComparison = { baseline: HarnessReplayMetrics; candidate: HarnessReplayMetrics; regressedFixtures: number };
@@ -17,6 +18,7 @@ export interface HarnessReplayReport {
   policyId: string;
   evaluatedAt: number;
   promoted: boolean;
+  selection?: Selection;
   reference: HarnessReplayComparison;
   heldOut: HarnessReplayComparison;
   probes?: { refresh: HarnessReplayComparison; readback: HarnessReplayComparison };
@@ -40,23 +42,37 @@ export function assessHarnessReplay(reference: HarnessReplayComparison, heldOut:
   return 'no_improvement';
 }
 
-async function validateSurface(surface: ObservationSurface): Promise<HarnessReplayReport> {
+async function validateSurface(surface: ObservationSurface, optimizer?: HarnessOptimizer): Promise<HarnessReplayReport> {
   const policyId = createHash('sha256').update([version, policyDigest, surface].join(':')).digest('hex');
   let reference = emptyComparison();
   let heldOut = emptyComparison();
   let probes: HarnessReplayReport['probes'];
   let reason: HarnessReplayReport['reason'];
+  let selection: Selection | undefined;
   try {
     const referenceCases = await probeHarnessReplay(surface, 'reference', replayPolicies);
     probes = { refresh: compareHarnessReplay(referenceCases, 'refresh'), readback: compareHarnessReplay(referenceCases, 'readback') };
     reference = compareHarnessReplay(referenceCases, 'composed');
+    // Mask bits correspond to refresh and readback. Only complete protection
+    // is eligible, even if a cheaper variant happened to win on the reference.
+    if (optimizer) {
+      selection = await optimizer.choose(replayPolicies.map(policy => referenceCases.map(row => {
+        const outcome = row[policy];
+        if (outcome.dispatch === 'unintended') return '0';
+        if (outcome.dispatch === 'repeated') return '1';
+        return outcome.success ? '3' : '2';
+      }).join('')));
+      if (!selection || (selection.agg !== 3 && selection.seq !== 3)) {
+        throw new Error('No complete recovery policy');
+      }
+    }
     const heldOutCases = await probeHarnessReplay(surface, 'heldOut', ['baseline', 'composed']);
     heldOut = compareHarnessReplay(heldOutCases, 'composed');
     reason = assessHarnessReplay(reference, heldOut);
   } catch {
     reason = 'fixture_error';
   }
-  return { surface, version, policyId, evaluatedAt: Date.now(), promoted: reason === undefined, reference, heldOut, probes, reason };
+  return { surface, version, selection, policyId, evaluatedAt: Date.now(), promoted: reason === undefined, reference, heldOut, probes, reason };
 }
 
 export class HarnessReplayGate {
@@ -64,7 +80,7 @@ export class HarnessReplayGate {
   private readonly validating = new Map<ObservationSurface, Promise<HarnessReplayReport>>();
   private writing = Promise.resolve();
 
-  constructor(private readonly reportPath?: string) {}
+  constructor(private readonly reportPath?: string, private readonly optimizer?: HarnessOptimizer) {}
 
   check(surface: ObservationSurface): HarnessReplayState {
     const report = this.reports.get(surface);
@@ -83,7 +99,7 @@ export class HarnessReplayGate {
     if (running) return running.then((report) => structuredClone(report));
     const report = this.reports.get(surface);
     if (report) return Promise.resolve(structuredClone(report));
-    const validation = validateSurface(surface).then(async (result) => {
+    const validation = validateSurface(surface, this.optimizer).then(async (result) => {
       this.reports.set(surface, result);
       await this.writeReports();
       return result;

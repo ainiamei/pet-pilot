@@ -9,6 +9,7 @@ on:
       - 'resources/tab-extension/**'
       - 'src/**'
       - 'electron.vite.config.ts'
+      - 'electron-builder.yml'
       - 'build/intovo-*.cjs'
       - 'build/icon.icns'
       - 'license-manager/**'
@@ -45,6 +46,10 @@ jobs:
         with:
           node-version: 22
           cache: npm
+      - uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7.6.0
+        with:
+          version: '0.12.5'
+          enable-cache: false
       - run: npm ci
       - run: npm run format:check
       - run: npm run lint
@@ -57,6 +62,10 @@ jobs:
           brew install libredwg
           echo "INTOVO_REQUIRE_DWG=1" >> "$GITHUB_ENV"
       - run: npm run build
+      - run: uvx ruff@0.16.3 check drivers-native/harness
+      - run: uvx ruff@0.16.3 format --check drivers-native/harness
+      - run: npm run build:harness2
+      - run: npm run test:harness2:runtime
       - run: npm run test:manager
       - run: npm run pack:manager -- --dir
       - run: npm run test:dispatch

@@ -63,6 +63,8 @@ import { LiveCommands } from './agent/liveCommands';
 import { readGeneratedImage } from './agent/localImageTurn';
 import { HarnessMemory } from './agent/harnessMemory';
 import { HarnessReplayGate } from './agent/harnessReplay';
+import { Harness2Worker } from './agent/harness2Worker';
+import { Harness2Learning } from './agent/harness2Learning';
 import { TabHandoff } from './drivers/tabHandoff';
 import { FailureLearning } from './agent/failureLearning';
 import { PersonalEvents } from './connectors/personalEvents';
@@ -200,6 +202,8 @@ let sharedModelRouter: ModelRouter;
 let orchestrator: AgentOrchestrator;
 let backgroundOrchestrator: AgentOrchestrator;
 let harnessReplay: HarnessReplayGate;
+let harnessWorker: Harness2Worker;
+let optimizer: Harness2Learning;
 let failureLearning: FailureLearning;
 let harnessMemory: HarnessMemory;
 let remoteGateway: RemoteGateway;
@@ -1944,6 +1948,10 @@ function registerIPC(workers: readonly AgentOrchestrator[]): void {
     broadcastToAll('pilot:settings-updated', store.updateSettings({ eventRules }));
   });
 
+  ipcMain.handle('pilot:harness-status', () => ({ ...optimizer.status(), state: harnessWorker.state }));
+  ipcMain.handle('pilot:suspend-harness-policy', (_event, id: unknown) =>
+    typeof id === 'string' && /^[a-f0-9]{64}$/u.test(id) && optimizer.suspend(id));
+  ipcMain.handle('pilot:clear-harness-policies', () => optimizer.forgetAll());
   ipcMain.handle('pilot:flag-wrong-action', (_e, data: { sessionId: string; messageId: string; wrong: boolean; toolCallId?: string }) => {
     const session = store.getSession(data?.sessionId);
     const message = session?.messages.find((item) => item.id === data?.messageId && item.role === 'assistant');
@@ -1951,6 +1959,11 @@ function registerIPC(workers: readonly AgentOrchestrator[]): void {
     if (data.toolCallId && !message.toolCalls.some((call) => call.id === data.toolCallId)) return false;
     message.wrongAction = data.wrong === true;
     const toolCallId = message.wrongAction ? data.toolCallId : undefined;
+    if (message.wrongAction) {
+      for (const call of message.toolCalls) {
+        if (call.harnessRepair && (!toolCallId || call.id === toolCallId)) optimizer.suspend(call.harnessRepair.id);
+      }
+    }
     if (!message.wrongAction || message.wrongActionToolId !== toolCallId) delete message.regressionCase;
     message.wrongActionToolId = toolCallId;
     if (toolCallId || message.regressionCase) message.regressionCase = recordRegression(message);
@@ -1972,6 +1985,7 @@ function registerIPC(workers: readonly AgentOrchestrator[]): void {
     const message = session?.messages.find((entry) => entry.role === 'assistant' && entry.id === messageId);
     if (!session || !message || message.runStatus === 'running') return false;
     harnessMemory.revoke(message.id);
+    if (!optimizer.revoke(message.id)) return false;
     failureLearning.revoke(message.id);
     message.harnessForgotten = true;
     message.harnessRetained = false;
@@ -2569,7 +2583,13 @@ app.whenReady().then(() => {
   workbenchDrafts = new WorkbenchDrafts(path.join(dataDir, 'workbench-drafts.json'), safeStorage, (id) => Boolean(store.getSession(id)));
   licenseStore = new OfflineLicenseStore(dataDir);
   canvasStore = new CanvasStore(dataDir);
-  harnessReplay = new HarnessReplayGate(path.join(dataDir, 'harness-replay.json'));
+  harnessWorker = new Harness2Worker(app.isPackaged ? process.resourcesPath : path.join(app.getAppPath(), 'resources'));
+  harnessReplay = new HarnessReplayGate(path.join(dataDir, 'harness-replay.json'),
+    harnessWorker.state === 'missing' ? undefined : harnessWorker);
+  optimizer = new Harness2Learning(path.join(dataDir, 'harness-policies.json'), harnessWorker, () => {
+    const { ai } = store.getSettings();
+    return ai.harnessLearningEnabled !== false && ai.harnessFailureLearningEnabled === true;
+  });
   failureLearning = new FailureLearning(path.join(dataDir, 'harness-failure-learning.json'));
   harnessMemory = new HarnessMemory(path.join(dataDir, 'harness-memory.json'));
   setImmediate(() => {
@@ -2687,6 +2707,7 @@ app.whenReady().then(() => {
     liveCommands,
     tabHandoff,
     failureLearning,
+    optimizer,
     store,
     osDriver,
     somAnnotator,
@@ -2973,6 +2994,7 @@ app.whenReady().then(() => {
 });
 
 app.on('before-quit', () => {
+  harnessWorker?.close();
   workbenchDrafts?.flushSync();
   tabHandoff.close();
   customPets?.cancel();

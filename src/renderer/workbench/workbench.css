@@ -1582,6 +1582,48 @@ html, body, #root {
   margin-top: 18px;
 }
 
+.harness-settings {
+  display: grid;
+  gap: 8px;
+  margin: 18px 0;
+  padding-block: 16px;
+  border-block: 1px solid var(--line);
+  font-size: 14px;
+}
+
+.harness-settings h3,
+.harness-settings ul,
+.harness-settings .settings-hint {
+  margin: 0;
+  padding: 0;
+}
+
+.harness-settings label,
+.harness-settings li,
+.harness-confirm {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.harness-settings li,
+.harness-confirm {
+  justify-content: space-between;
+  flex-wrap: wrap;
+  padding-block: 8px;
+}
+
+.harness-settings summary {
+  cursor: pointer;
+  font-size: 13px;
+  line-height: 1.75;
+}
+
+.harness-settings :focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
 .system-permissions-list {
   list-style: none;
   margin: 0;

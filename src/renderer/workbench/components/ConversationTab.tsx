@@ -307,6 +307,9 @@ function ToolRecord({ tool, toolIndex, message, sessionId, model }: {
         {argumentsText && <CopyMessage text={argumentsText} label="复制调用参数" notify={model.flashBanner} />}
       </div>
       <pre>{argumentsText}</pre>
+      {tool.harnessRepair && <p className="settings-hint">
+        Harness² {tool.harnessRepair.reused ? '复用已验证的参数修正' : '在本机修正了工具参数'}，通过 {tool.harnessRepair.checks} 项独立检查。
+      </p>}
       {tool.result && !logs.some((log) => log.output === tool.result) && <>
         <div className="tool-section-title">
           <strong>执行返回</strong>

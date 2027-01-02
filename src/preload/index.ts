@@ -351,6 +351,9 @@ const pilotAPI = {
   recordRegression: (sessionId: string, messageId: string) => ipcRenderer.invoke('pilot:record-regression', { sessionId, messageId }),
   forgetHarnessExperience: (sessionId: string, messageId: string): Promise<boolean> =>
     ipcRenderer.invoke('pilot:forget-harness-experience', { sessionId, messageId }),
+  harnessStatus: (): Promise<unknown> => ipcRenderer.invoke('pilot:harness-status'),
+  suspendHarnessPolicy: (id: string): Promise<boolean> => ipcRenderer.invoke('pilot:suspend-harness-policy', id),
+  clearHarnessPolicies: (): Promise<boolean> => ipcRenderer.invoke('pilot:clear-harness-policies'),
   exportRegressions: () => ipcRenderer.invoke('pilot:export-regressions'),
   auditArtifact: (sessionId: string, file: string) => ipcRenderer.invoke('pilot:audit-artifact', { sessionId, file }),
   editMemory: (id: string, content: string) => ipcRenderer.invoke('pilot:edit-memory', { id, content }),

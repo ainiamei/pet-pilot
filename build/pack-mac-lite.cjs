@@ -64,6 +64,7 @@ function main() {
   }
 
   const appsLink = path.join(stageDir, 'Applications');
+  require('./intovo-harness.cjs').verifyWorker(path.join(stageDir, 'Intovo.app', 'Contents', 'Resources', 'harness2'));
   try {
     fs.unlinkSync(appsLink);
   } catch {}

@@ -165,6 +165,7 @@ export interface ToolCallEntry {
   status: 'running' | 'awaiting_approval' | 'done' | 'error';
   verification?: HarnessVerification;
   harnessFailure?: HarnessFailure;
+  harnessRepair?: { id: string; reused: boolean; checks: number };
   harnessBrowserOrigin?: string;
   result?: string;
   durationMs?: number;

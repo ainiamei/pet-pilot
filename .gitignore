@@ -9,6 +9,9 @@ offline-assets/
 .local-app/
 build/icon.iconset/
 resources/bin/mac-driver
+resources/harness2/
+resources/.harness-*/
+drivers-native/harness/**/__pycache__/
 /main
 
 # OS & Editor Artifacts

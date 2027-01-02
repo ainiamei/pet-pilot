@@ -70,6 +70,7 @@ import { chatAttemptHistory, retrySteeringNotes } from './chatAttempts';
 import { extendTaskRequirements } from './steeringRequirements';
 import type { TabHandoff } from '../drivers/tabHandoff';
 import type { FailureLearning } from './failureLearning';
+import type { Harness2Learning, Repair } from './harness2Learning';
 import { ActionObservations, isRecoveryRead, ObservationRequired, recoveryTools, type ObservationSurface } from './actionObservations';
 import { isModelInterruption } from './modelTransport';
 import { learnHarness, queueHarnessReplay, type HarnessReplayValidator } from './harnessLearning';
@@ -353,6 +354,7 @@ export class AgentOrchestrator {
   private readonly tabHandoff?: TabHandoff;
   private readonly tabConversation = new TabPageConversation();
   private readonly failureLearning?: FailureLearning;
+  private readonly optimizer?: Harness2Learning;
   private readonly adaptiveToolWindow: boolean;
   private memoryWrites = Promise.resolve();
 
@@ -379,12 +381,14 @@ export class AgentOrchestrator {
     harnessMemory?: HarnessMemory;
     tabHandoff?: TabHandoff;
     failureLearning?: FailureLearning;
+    optimizer?: Harness2Learning;
     adaptiveToolWindow?: boolean;
     readOnlyChatWorker?: boolean;
   }) {
     this.liveCommands = deps.liveCommands;
     this.tabHandoff = deps.tabHandoff;
     this.failureLearning = deps.failureLearning;
+    this.optimizer = deps.optimizer;
     this.adaptiveToolWindow = deps.adaptiveToolWindow !== false;
     this.store = deps.store;
     this.modelRouter.setProfilesProvider(() => this.store.getSettings().modelProfiles || []);
@@ -1085,6 +1089,7 @@ export class AgentOrchestrator {
       return session;
     }
     const turnSources = new TurnSources(session.workspaceDir);
+    const repairs = new Map<ToolCallEntry, Repair>();
     const sourceMessage = previous ?? userMsg;
     const instruction = previous && !previous.inputContext?.generated
       ? notesForTurn({ ...previous, prompt: previous.content, mode: previous.executionMode })?.command ??
@@ -2170,6 +2175,8 @@ export class AgentOrchestrator {
           : inferTaskIntent(prompt, Boolean(original.attachments?.length || original.mentionPin));
       };
       let intent = currentIntent();
+      const optimizer = !restricted && !handoffOrigin && !resume && !industry && harnessEnabled &&
+        settings.ai.harnessFailureLearningEnabled === true ? this.optimizer : undefined;
       const learnFailures = !restricted && !handoffOrigin && settings.ai.harnessLearningEnabled !== false &&
         settings.ai.harnessFailureLearningEnabled === true ? this.failureLearning : undefined;
       const handoffTools = new Set(['browser_control', 'update_plan', 'read_file', 'write_file', 'office_file', 'export_office_document']);
@@ -2251,7 +2258,8 @@ export class AgentOrchestrator {
         !params.skillId && !params.sourceContext && !initialChecks.length && !slashWorkflowExpansion?.matched &&
         allowedTools.has('export_office_document') && ['auto', 'computer_use'].includes(mode)
         ? documentTurn(original.content, requirements, session.currentCwd || session.workspaceDir) : undefined;
-      const toolHint = recheck ? '' : intentGuidance(intent, availableTools);
+      const learned = optimizer?.guidance(session.workspaceDir, toolDefinitions, intent.sources.flatMap(source => [...source.tools]));
+      const toolHint = recheck ? '' : [intentGuidance(intent, availableTools), learned].filter(Boolean).join('。');
 
       const platformName =
         process.platform === 'darwin' ? 'macOS' : process.platform === 'win32' ? 'Windows' : 'Linux';
@@ -3735,6 +3743,8 @@ ${session.rollingSummary}` });
               break;
             }
             if (!isSafeParallelReadOnlyTool(candidate.name, cArgs)) break;
+            const definition = toolDefinitions.get(candidate.name);
+            if (!definition || toolArgumentProblem(definition.parameters, cArgs)) break;
             if (planModeActive && !isToolAllowedInPlanMode(candidate.name, cArgs).allowed) break;
             parallelBatch.push({ id: candidate.id, name: candidate.name, args: cArgs });
           }
@@ -3792,8 +3802,19 @@ ${session.rollingSummary}` });
             malformedArgs = true;
           }
           const spec = toolDefinitions.get(requested.name);
-          const inputProblem = spec && !malformedArgs && !this.pluginManager.isDynamicPluginTool(requested.name)
+          let inputProblem = spec && !malformedArgs && !this.pluginManager.isDynamicPluginTool(requested.name)
             ? toolArgumentProblem(spec.parameters, parsedArgs) : undefined;
+          // Try edits only on the argument object. No tool, approval, or hook is
+          // run by a trial. The chosen request enters the ordinary guards below.
+          const argumentRepair = inputProblem && spec && optimizer && !batchRecovery && !steering.changed &&
+            !prefetchedReadOnly.has(requested.id) && !changesExternalState(requested.name, parsedArgs)
+            ? await optimizer.prepare(session.workspaceDir, requested.name, spec.parameters, parsedArgs, assistantMsg.id, abortController.signal)
+            : undefined;
+          abortController.signal.throwIfAborted();
+          if (argumentRepair && spec) {
+            parsedArgs = argumentRepair.args;
+            inputProblem = toolArgumentProblem(spec.parameters, parsedArgs);
+          }
           const normalized = normalizeBrowserTool(requested.name, parsedArgs);
           const tc = { ...requested, name: normalized.name };
           parsedArgs = normalized.args;
@@ -3811,6 +3832,10 @@ ${session.rollingSummary}` });
           assistantMsg.toolCalls = assistantMsg.toolCalls || [];
           const toolIndex = assistantMsg.toolCalls.push(callEntry) - 1;
           const commandTarget = { sessionId: session.id, messageId: assistantMsg.id, toolId: tc.id, toolIndex };
+          if (argumentRepair) {
+            repairs.set(callEntry, argumentRepair);
+            callEntry.harnessRepair = { id: argumentRepair.policyId, reused: argumentRepair.reused, checks: argumentRepair.checks };
+          }
           this.onSessionUpdate(session);
 
           const phase = this.phaseForTool(tc.name);
@@ -3884,6 +3909,13 @@ ${session.rollingSummary}` });
                 throw new Error(`生命周期 Hook (PreToolUse) 拦截：${preHook.blockReason || '策略不允许执行该操作'}`);
               }
               if (preHook.updatedArgs) {
+                if (argumentRepair) {
+                  repairs.delete(callEntry);
+                  delete callEntry.harnessRepair;
+                  if (spec && toolArgumentProblem(spec.parameters, preHook.updatedArgs)) {
+                    throw new Error('更新后的参数未通过检查，工具没有执行。');
+                  }
+                }
                 parsedArgs = preHook.updatedArgs;
                 callEntry.args = commandDisplayArgs(tc.name, parsedArgs);
               }
@@ -5120,6 +5152,13 @@ ${session.rollingSummary}` });
         this.onPresenceChange(stopped
           ? { phase: 'idle', statusText: '', sessionId: session.id }
           : { phase: 'error', statusText: '已达到最大执行步数', sessionId: session.id });
+      }
+      for (const [call, repair] of repairs) {
+        const accepted = (assistantMsg.runStatus === 'completed' || assistantMsg.runStatus === 'answered') &&
+          call.status === 'done' && !call.harnessFailure && !assistantMsg.wrongAction;
+        if (repair.finish(accepted ? 'success' : call.status === 'error' ? 'failure' : 'discard')) {
+          if (!repair.reused) assistantMsg.harnessRetained = true;
+        }
       }
       assistantMsg.sourceReferences = turnSources.references(assistantMsg.content, session.currentCwd || session.workspaceDir);
       this.store.upsertSession(session);
