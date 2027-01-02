@@ -13,6 +13,13 @@ import { ModelVersionStore, type ManagedModelKind } from './modelVersionStore';
 import { trackDiffusionSampling, type DiffusionSampling } from './diffusionProgress';
 import { BundledAdapter } from './industrialAdapter';
 import { TextSlot, waitForTextServer, type LocalTextProgress } from './textSlot';
+import {
+  buildWindowsLlamaServerFlags,
+  detectWindowsGpuInfo,
+  resolveWindowsInferenceProfile,
+  type LocalComputeBackend,
+  type WindowsInferenceProfile
+} from './winInferenceTuning';
 
 const adapterStore = new BundledAdapter();
 const run = promisify(execFile);
@@ -262,13 +269,21 @@ export function buildLocalTextServerArgs(opts: {
   isConstrainedMac?: boolean;
   isBundledCpu?: boolean;
   cpuThreads?: string;
+  windowsProfile?: WindowsInferenceProfile;
 }): string[] {
   const embeddings = Boolean(opts.embeddings);
   const platform = opts.platform ?? process.platform;
   const isConstrainedMac = opts.isConstrainedMac ?? constrainedMac;
-  const isBundledCpu = opts.isBundledCpu ?? bundledCpu;
+  const winProf = platform === 'win32' ? opts.windowsProfile : undefined;
+  const isBundledCpu = winProf ? !winProf.useGpu : (opts.isBundledCpu ?? bundledCpu);
   const cpuThreads = opts.cpuThreads ?? bundledCpuThreads;
-  const contextSize = embeddings ? '512' : isConstrainedMac ? '8192' : '16384';
+  const contextSize = embeddings
+    ? '512'
+    : winProf
+      ? String(winProf.ctxSize)
+      : isConstrainedMac
+        ? '8192'
+        : '16384';
 
   const args = [
     '--model', opts.text,
@@ -301,16 +316,20 @@ export function buildLocalTextServerArgs(opts: {
         '--spec-draft-n-min', '1'
       );
     }
-    if (platform === 'darwin') {
-      args.push('--n-gpu-layers', isConstrainedMac ? '0' : '99');
-    }
-    if (!isBundledCpu) {
-      args.push('--flash-attn', 'on');
-      if (platform === 'darwin' && opts.model === textModel && !opts.mmproj && !opts.draftModel) {
-        args.push('--no-warmup');
-      }
+    if (winProf) {
+      args.push(...buildWindowsLlamaServerFlags(winProf, { hasMmproj: Boolean(opts.mmproj) }));
     } else {
-      args.push('--threads', cpuThreads, '--batch-size', '256', '--ubatch-size', '128', '--no-warmup');
+      if (platform === 'darwin') {
+        args.push('--n-gpu-layers', isConstrainedMac ? '0' : '99');
+      }
+      if (!isBundledCpu) {
+        args.push('--flash-attn', 'on');
+        if (platform === 'darwin' && opts.model === textModel && !opts.mmproj && !opts.draftModel) {
+          args.push('--no-warmup');
+        }
+      } else {
+        args.push('--threads', cpuThreads, '--batch-size', '256', '--ubatch-size', '128', '--no-warmup');
+      }
     }
   }
   return args;
@@ -338,7 +357,8 @@ async function startServer(
   embeddings = false,
   mmproj?: string,
   draftModel?: string,
-  adapter?: string
+  adapter?: string,
+  windowsProfile?: WindowsInferenceProfile
 ) {
   const isCurrent = () => !quitting && !signal?.aborted && (activeServer === instance || probeServer === instance || embeddingServer === instance);
   const port = await localPort();
@@ -354,7 +374,8 @@ async function startServer(
     port,
     embeddings,
     mmproj: validMmproj,
-    draftModel: validDraft
+    draftModel: validDraft,
+    windowsProfile
   });
   if (adapter && !embeddings && !validMmproj && !validDraft) args.push('--lora', adapter);
   const child = spawn(server, args, { cwd: path.dirname(server), windowsHide: true,
@@ -421,24 +442,40 @@ function textServer(config: AIModelConfig, requireVision = false) {
   });
   const useAdapter = config.enableIndustrialAdapter !== false && text === bundledText &&
     !effectiveMmproj && !draftText && Boolean(fileInfo(path.resolve(text, '../../industrial/manifest.json')));
-  const identity = JSON.stringify([textAlias, fingerprints, useAdapter]);
+  const preferredWinBackend: LocalComputeBackend = config.localComputeBackend || 'auto';
+  const identity = JSON.stringify([textAlias, fingerprints, useAdapter, process.platform === 'win32' ? preferredWinBackend : 'default']);
   if (activeServer && activeServer.identity !== identity) {
     if (activeServer.users) throw new Error('正在使用原模型。请在推理结束后切换模型。');
     releaseIdleBundledText(false);
   }
   const instance: TextServer = activeServer ??= { identity, users: 0, slot: new TextSlot(), loaded: false };
+  async function startWithWinFallback(mm?: string, draft?: string, adapterFile?: string) {
+    if (process.platform !== 'win32') {
+      return startServer(instance, server, text, textAlias, undefined, false, mm, draft, adapterFile);
+    }
+    const gpu = detectWindowsGpuInfo();
+    const primaryProfile = resolveWindowsInferenceProfile({ preferredBackend: preferredWinBackend, gpu });
+    try {
+      return await startServer(instance, server, text, textAlias, undefined, false, mm, draft, adapterFile, primaryProfile);
+    } catch (err) {
+      if (!primaryProfile.useGpu || activeServer !== instance || quitting) throw err;
+      const cpuFallback = resolveWindowsInferenceProfile({ preferredBackend: 'cpu', gpu, forceCpuFallback: true });
+      console.warn(`[offlineModels] Windows ${primaryProfile.backend} startup failed, falling back to CPU:`, err);
+      return startServer(instance, server, text, textAlias, undefined, false, mm, draft, adapterFile, cpuFallback);
+    }
+  }
   async function loadText() {
     const adapter = useAdapter ? await adapterStore.resolve(text) : undefined;
     if (adapter) {
       try {
-        return await startServer(instance, server, text, textAlias, undefined, false, undefined, undefined, adapter.file);
+        return await startWithWinFallback(undefined, undefined, adapter.file);
       } catch (error) {
         if (activeServer !== instance || quitting) throw error;
         adapterStore.disable(adapter);
         console.warn('工业适配器启动失败，本次运行已恢复原模型。');
       }
     }
-    return startServer(instance, server, text, textAlias, undefined, false, effectiveMmproj, draftText);
+    return startWithWinFallback(effectiveMmproj, draftText);
   }
   const startup = instance.ready ??= loadText()
     .then((connection) => {

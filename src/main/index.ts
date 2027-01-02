@@ -42,6 +42,7 @@ import { WinAgendaConnector } from './connectors/winAgenda';
 import type { CanvasChange, MailConnectorSettings, MorningBriefAction } from '../shared/types';
 import { RemoteGateway } from './remote/remoteGateway';
 import { RemoteChannels } from './remote/remoteSettings';
+import { MobileRemoteBridgeServer } from './remote/mobileBridgeServer';
 import { checkOfflineModelFile, getBundledTextRuntimeState, managedOfflineModels, offlineAdapterVersion, offlineModelStatus, prewarmBundledText, releaseIdleBundledText, stopOfflineModels, useBundledText } from './models/offlineModels';
 import { installQwen35VisionProjector, offlineVisionModelName, offlineVisionReady, OFFLINE_VISION_MODEL, stopBundledVision } from './models/offlineVision';
 import { ModelRouter } from './agent/modelRouter';
@@ -208,6 +209,7 @@ let failureLearning: FailureLearning;
 let harnessMemory: HarnessMemory;
 let remoteGateway: RemoteGateway;
 let remoteChannels: RemoteChannels;
+let mobileBridge: MobileRemoteBridgeServer;
 let personalAgenda: PersonalAgendaConnector;
 let durableTasks: DurableTasks;
 let personalEvents: PersonalEvents;
@@ -1759,6 +1761,34 @@ function registerIPC(workers: readonly AgentOrchestrator[]): void {
     try { return { ok: true, channels: await remoteChannels.save(input) }; }
     catch (error) { return { ok: false, error: (error as Error).message }; }
   });
+  ipcMain.handle('pilot:remote-pairing-start', async (_e, input: {
+    provider: 'telegram' | 'feishu' | 'wecom';
+    appId?: string;
+    secret?: string;
+    profile?: RemoteChannelUpdate['profile'];
+    brief?: boolean;
+    progressScreens?: boolean;
+  }) => {
+    try { return { ok: true, ...(await remoteChannels.startPairing(input)) }; }
+    catch (error) { return { ok: false, error: (error as Error).message }; }
+  });
+  ipcMain.handle('pilot:remote-pairing-status', (_e, provider: 'telegram' | 'feishu' | 'wecom') => {
+    return remoteChannels.getPairingStatus(provider);
+  });
+  ipcMain.handle('pilot:remote-pairing-cancel', (_e, provider: 'telegram' | 'feishu' | 'wecom') => {
+    return { ok: remoteChannels.cancelPairing(provider) };
+  });
+  ipcMain.handle('pilot:mobile-bridge-status', () => mobileBridge.getStatus());
+  ipcMain.handle('pilot:mobile-bridge-start', async (_e, opts?: { port?: number; publicBaseUrl?: string }) => {
+    try { return { ok: true, status: await mobileBridge.start(opts) }; }
+    catch (error) { return { ok: false, error: (error as Error).message }; }
+  });
+  ipcMain.handle('pilot:mobile-bridge-rotate', async () => {
+    return { ok: true, status: await mobileBridge.rotateToken() };
+  });
+  ipcMain.handle('pilot:mobile-bridge-stop', async () => {
+    return { ok: true, status: await mobileBridge.stop() };
+  });
   ipcMain.handle('pilot:save-morning-brief', (_e, input: MorningBriefSettings) => {
     if (!['darwin', 'win32'].includes(process.platform) || !/^([01]\d|2[0-3]):[0-5]\d$/.test(input.time) ||
         (input.enabled && !input.calendar && !input.reminders && !input.notes && !input.mail)) {
@@ -2883,6 +2913,48 @@ app.whenReady().then(() => {
   });
   remoteChannels = new RemoteChannels(path.join(app.getPath('userData'), 'petpilot-data', 'remote-channels.json'), remoteGateway);
   remoteChannels.start();
+  mobileBridge = new MobileRemoteBridgeServer({
+    isBusy: () => orchestrator.isBusy(),
+    listSessions: () =>
+      store
+        .getSessions()
+        .slice(0, 8)
+        .map((s) => {
+          const lastAsst = [...s.messages].reverse().find((m) => m.role === 'assistant' && m.content?.trim());
+          return {
+            id: s.id,
+            title: s.title || '未命名会话',
+            updatedAt: s.updatedAt,
+            messageCount: s.messages.length,
+            lastReply: lastAsst?.content?.slice(0, 260)
+          };
+        }),
+    getSessionMessages: (sessionId) => {
+      const s = store.getSession(sessionId);
+      if (!s) return null;
+      return s.messages.slice(-12).map((m) => ({
+        role: m.role,
+        content: m.content,
+        createdAt: m.createdAt
+      }));
+    },
+    onDispatch: async ({ prompt, sessionId }) => {
+      const targetSession = (sessionId && store.getSession(sessionId)) || store.createSession(`📱 ${prompt.slice(0, 24)}`);
+      broadcastToAll('pilot:session-updated', targetSession);
+      void orchestrator
+        .sendMessage({
+          sessionId: targetSession.id,
+          prompt,
+          mode: 'auto'
+        })
+        .catch(() => {});
+      return { ok: true, sessionId: targetSession.id };
+    },
+    onStop: () => {
+      orchestrator.stopActiveRun();
+      return true;
+    }
+  });
   durableTasks.start();
   personalEvents.start();
   if (process.platform === 'darwin' || process.platform === 'win32') {
@@ -3001,6 +3073,7 @@ app.on('before-quit', () => {
   stopBundledVision();
   stopOfflineModels();
   remoteChannels?.stop();
+  void mobileBridge?.stop();
   durableTasks?.close();
   personalEvents?.close();
   clearInterval(morningBriefTimer);

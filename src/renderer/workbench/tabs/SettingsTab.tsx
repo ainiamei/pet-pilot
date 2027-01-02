@@ -151,6 +151,27 @@ export default function SettingsTab({ model }: { model: WorkbenchState }) {
               />
               智能混合脑自动接力（本地 4B 遇复杂多步/连续失败时自动升档云端模型）
             </label>
+            <label style={{ display: 'flex', alignItems: 'center', gap: 8, marginTop: 8, fontSize: 12 }}>
+              <span>Windows 本地推理加速后端：</span>
+              <select
+                value={settings.ai.localComputeBackend || 'auto'}
+                onChange={(event) =>
+                  setSettings({
+                    ...settings,
+                    ai: {
+                      ...settings.ai,
+                      localComputeBackend: event.target.value as 'auto' | 'vulkan' | 'cuda' | 'directml' | 'cpu'
+                    }
+                  })
+                }
+              >
+                <option value="auto">自动优选 GPU（CUDA / Vulkan / DirectML → CPU 兜底）</option>
+                <option value="cuda">NVIDIA CUDA 加速</option>
+                <option value="vulkan">Vulkan 通用 GPU 加速（AMD / Intel / NVIDIA）</option>
+                <option value="directml">DirectML 加速（Windows 核显/独显）</option>
+                <option value="cpu">纯 CPU 多线程兼容模式</option>
+              </select>
+            </label>
           </div>
           {offline && <div className="settings-hint" role="status">
             <div>本地推理：{offline.textReady ? offline.textModel + ' 已就绪' : '需要离线版'}</div>

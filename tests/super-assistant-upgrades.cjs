@@ -141,7 +141,11 @@ buildSync({
       "export { searchSessionsFullText, rankPaletteActions } from './src/renderer/workbench/components/commandPaletteSearch';",
       "export { isOrdinaryChat, isFastChatEligible } from './src/main/agent/quickChat';",
       "export { ModelRouter } from './src/main/agent/modelRouter';",
-      "export { computeLicenseExpiryWarning } from './src/renderer/workbench/components/LicenseExpiryBanner';"
+      "export { computeLicenseExpiryWarning } from './src/renderer/workbench/components/LicenseExpiryBanner';",
+      "export { detectWindowsGpuInfo, resolveWindowsInferenceProfile, buildWindowsLlamaServerFlags } from './src/main/models/winInferenceTuning';",
+      "export { resolveWindowsFontFallback, normalizeWindowsDeliveryPath, discoverWindowsDeliveryToolchain } from './src/main/system/windowsDeliveryParity';",
+      "export { RemotePairingManager, parsePairingCommand } from './src/main/remote/remotePairing';",
+      "export { MobileRemoteBridgeServer, pickBestLanIpv4 } from './src/main/remote/mobileBridgeServer';"
     ].join('\n'),
     resolveDir: root,
     loader: 'ts'
@@ -501,7 +505,17 @@ const {
   ModelRouter,
   resolveDiscoveredOfflineWeights,
   resolveEffectiveTextMmproj,
-  computeLicenseExpiryWarning
+  computeLicenseExpiryWarning,
+  detectWindowsGpuInfo,
+  resolveWindowsInferenceProfile,
+  buildWindowsLlamaServerFlags,
+  resolveWindowsFontFallback,
+  normalizeWindowsDeliveryPath,
+  discoverWindowsDeliveryToolchain,
+  RemotePairingManager,
+  parsePairingCommand,
+  MobileRemoteBridgeServer,
+  pickBestLanIpv4
 } = require(bundle);
 
 app.setPath('userData', path.join(scratch, 'userdata'));
@@ -8141,6 +8155,258 @@ rl.on('line', (l) => {
       .split('\n').length;
     assert.ok(govLines < 1000, `EngineeringGovernancePanel.tsx should be slimmed under 1000 lines, got ${govLines}`);
     console.log(`PASS 134. EngineeringGovernancePanel modularized into governance/ sub-tabs (${govLines} lines)`);
+  }
+
+  // 135. M1: Windows Offline Inference Tuning (CUDA / Vulkan / DirectML / CPU auto-detection & graceful fallback)
+  {
+    const rtxGpu = detectWindowsGpuInfo({
+      nvidiaSmi: 'NVIDIA GeForce RTX 4060 Laptop GPU, 8188\n',
+      hasVulkanDll: true,
+      hasDirectMlDll: true
+    });
+    assert.ok(rtxGpu && rtxGpu.vendor === 'nvidia' && rtxGpu.vramMb === 8188 && rtxGpu.hasCuda === true);
+    const cudaProf = resolveWindowsInferenceProfile({ preferredBackend: 'auto', gpu: rtxGpu, totalRamGb: 16, logicalCores: 16 });
+    assert.equal(cudaProf.backend, 'cuda');
+    assert.equal(cudaProf.useGpu, true);
+    assert.equal(cudaProf.gpuLayers, 99);
+    assert.equal(cudaProf.ctxSize, 16384);
+    assert.equal(cudaProf.flashAttn, true);
+
+    const winCudaArgs = buildLocalTextServerArgs({
+      text: 'C:\\Intovo\\models\\text.gguf',
+      model: 'Qwen3.5-4B',
+      port: 18090,
+      platform: 'win32',
+      windowsProfile: cudaProf
+    });
+    assert.equal(winCudaArgs.includes('--n-gpu-layers'), true);
+    assert.equal(winCudaArgs[winCudaArgs.indexOf('--n-gpu-layers') + 1], '99');
+    assert.equal(winCudaArgs.includes('--flash-attn'), true);
+
+    // AMD / Intel 4GB laptop via WMI -> Vulkan hybrid offload (28 layers, 8192 ctx)
+    const amdGpu = detectWindowsGpuInfo({
+      wmiGpus: JSON.stringify([
+        { Name: 'Microsoft Basic Display Adapter', AdapterRAM: 0 },
+        { Name: 'AMD Radeon RX 6500M', AdapterRAM: 4 * 1024 * 1024 * 1024 }
+      ]),
+      hasVulkanDll: true,
+      hasDirectMlDll: true
+    });
+    assert.ok(amdGpu && amdGpu.vendor === 'amd' && amdGpu.hasVulkan === true && amdGpu.hasCuda === false);
+    const vkProf = resolveWindowsInferenceProfile({ preferredBackend: 'auto', gpu: amdGpu, totalRamGb: 16, logicalCores: 12 });
+    assert.equal(vkProf.backend, 'vulkan');
+    assert.equal(vkProf.gpuLayers, 28);
+
+    // DirectML explicit selection & forced CPU fallback
+    const dmlProf = resolveWindowsInferenceProfile({ preferredBackend: 'directml', gpu: amdGpu, totalRamGb: 16, logicalCores: 12 });
+    assert.equal(dmlProf.backend, 'directml');
+    const cpuFallback = resolveWindowsInferenceProfile({ preferredBackend: 'auto', gpu: rtxGpu, totalRamGb: 8, logicalCores: 8, forceCpuFallback: true });
+    assert.equal(cpuFallback.backend, 'cpu');
+    assert.equal(cpuFallback.useGpu, false);
+    assert.equal(cpuFallback.gpuLayers, 0);
+    assert.equal(cpuFallback.ctxSize, 4096);
+    const flags = buildWindowsLlamaServerFlags(cpuFallback);
+    assert.equal(flags.includes('--no-warmup'), true);
+    console.log('PASS 135. Windows GPU/CPU inference tuning selects CUDA/Vulkan/DirectML layers and gracefully falls back to CPU');
+  }
+
+  // 136. M2: Windows Per-Monitor DPI V2 driver parity & Office/PDF/DWG font/path/toolchain discovery
+  {
+    const winPs1 = fs.readFileSync(path.join(root, 'drivers-native/win/win-driver.ps1'), 'utf-8');
+    const resPs1 = fs.readFileSync(path.join(root, 'resources/bin/win-driver.ps1'), 'utf-8');
+    assert.equal(winPs1, resPs1, 'resources/bin/win-driver.ps1 must stay synced with drivers-native/win/win-driver.ps1');
+    assert.match(winPs1, /SetProcessDpiAwarenessContext/);
+    assert.match(winPs1, /EnablePerMonitorDpiV2/);
+    assert.match(winPs1, /"dpi-info"/);
+
+    // Font fallback prevents tofu/overhang when rendering macOS templates on Windows
+    const pfFont = resolveWindowsFontFallback('PingFang SC');
+    assert.equal(pfFont.resolved, 'Microsoft YaHei');
+    assert.equal(pfFont.mapped, true);
+    const monoFont = resolveWindowsFontFallback('Menlo');
+    assert.equal(monoFont.resolved, 'Consolas');
+
+    // Long path normalization adds \\?\ prefix when >= 248 chars
+    const longWinPath = 'C:/Users/Engineer/Projects/' + 'sub/'.repeat(65) + 'housing-drawing.dwg';
+    const normLong = normalizeWindowsDeliveryPath(longWinPath);
+    assert.ok(normLong.startsWith('\\\\?\\C:\\Users\\Engineer\\'));
+    assert.equal(normalizeWindowsDeliveryPath('D:/drawings/part.dwg'), 'D:\\drawings\\part.dwg');
+
+    // Toolchain discovery finds LibreOffice, Office16, and ODA DWG converter cleanly
+    const mockInstalled = new Set([
+      'C:\\Program Files\\LibreOffice\\program\\soffice.exe',
+      'C:\\Program Files\\Microsoft Office\\root\\Office16\\POWERPNT.EXE',
+      'C:\\Program Files\\ODA\\ODAFileConverter\\ODAFileConverter.exe'
+    ]);
+    const tc = discoverWindowsDeliveryToolchain({
+      env: { ProgramFiles: 'C:\\Program Files', 'ProgramFiles(x86)': 'C:\\Program Files (x86)', LOCALAPPDATA: 'C:\\Users\\Dev\\AppData\\Local' },
+      existsSync: (p) => mockInstalled.has(p)
+    });
+    assert.equal(tc.hasPdfExport, true);
+    assert.equal(tc.hasNativeOffice, true);
+    assert.equal(tc.hasDwgConverter, true);
+    console.log('PASS 136. Windows Per-Monitor DPI V2 driver and Office/PDF/DWG parity helpers verified');
+  }
+
+  // 137. M3: Windows Lite NSIS packager dry-run & cross-platform signing/notarization/HTTPS preflight
+  {
+    const { execFileSync } = require('node:child_process');
+    const winDry = JSON.parse(
+      execFileSync(
+        process.execPath,
+        [path.join(root, 'build', 'pack-win-lite.cjs'), '--dry-run'],
+        { env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' }, encoding: 'utf-8' }
+      )
+    );
+    assert.equal(winDry.ok, true);
+    assert.match(winDry.artifactFilename, /^Intovo-Setup-.*-win-x64-Lite\.exe$/);
+    assert.match(winDry.latestYmlPreview, /path: Intovo-Setup-/);
+
+    const { evaluateReleasePreflight } = require(path.join(root, 'build', 'release-signing-preflight.cjs'));
+    const emptyReport = await evaluateReleasePreflight({ env: {}, hasLocalMacCert: false });
+    assert.equal(emptyReport.allReady, false);
+    assert.ok(emptyReport.macOS.missing.length >= 2);
+    assert.ok(emptyReport.windows.missing.length >= 1);
+
+    const fullReport = await evaluateReleasePreflight({
+      env: {
+        CSC_LINK: '/tmp/cert.p12',
+        APPLE_ID: 'dev@example.com',
+        APPLE_APP_SPECIFIC_PASSWORD: 'xxxx-xxxx-xxxx-xxxx',
+        APPLE_TEAM_ID: 'TEAM123456',
+        WIN_CSC_LINK: '/tmp/win.pfx',
+        WIN_CSC_KEY_PASSWORD: 'secret',
+        ECS_HOST: '106.14.137.99'
+      },
+      domain: 'dl.intovo.example.com',
+      mockResolvedIps: ['106.14.137.99']
+    });
+    assert.equal(fullReport.allReady, true);
+    assert.equal(fullReport.macOS.ready, true);
+    assert.equal(fullReport.windows.ready, true);
+    assert.equal(fullReport.https.ready, true);
+    console.log('PASS 137. Windows Lite NSIS packager dry-run and dual-platform signing/HTTPS preflight verified');
+  }
+
+  // 138. M4: 1-Click /bind 6-Digit Pairing for Feishu / WeCom / Telegram (DM-only, constant-time, auto-expire)
+  {
+    assert.equal(parsePairingCommand('/bind 654321'), '654321');
+    assert.equal(parsePairingCommand('绑定 123456'), '123456');
+    assert.equal(parsePairingCommand('/bind 12'), null);
+
+    const pm = new RemotePairingManager();
+    const now = 1_700_000_000_000;
+    const sess = pm.startPairing('feishu', 60_000, now);
+    assert.match(sess.code, /^\d{6}$/);
+    assert.equal(sess.status, 'waiting');
+
+    // Group chat must be rejected to prevent hijacking
+    const grpAttempt = pm.tryConsumePairing(
+      'feishu',
+      { direct: false, recipient: 'oc_group1', operator: 'ou_attacker', text: `/bind ${sess.code}` },
+      now + 5000
+    );
+    assert.equal(grpAttempt.handled, true);
+    assert.equal(grpAttempt.matched, false);
+    assert.match(grpAttempt.replyText || '', /私聊/);
+
+    // Wrong code rejected cleanly
+    const wrongAttempt = pm.tryConsumePairing(
+      'feishu',
+      { direct: true, recipient: 'oc_dm1', operator: 'ou_owner', text: '/bind 000000' },
+      now + 6000
+    );
+    assert.equal(wrongAttempt.matched, false);
+
+    // Valid DM code binds recipient & operator and prevents replay
+    const okBind = pm.tryConsumePairing(
+      'feishu',
+      { direct: true, recipient: 'oc_dm1', operator: 'ou_owner', text: `/bind ${sess.code}` },
+      now + 7000
+    );
+    assert.equal(okBind.handled, true);
+    assert.equal(okBind.matched, true);
+    assert.equal(okBind.recipient, 'oc_dm1');
+    assert.equal(okBind.operator, 'ou_owner');
+    assert.equal(pm.getStatus('feishu', now + 8000)?.status, 'paired');
+
+    // Replay of same code after pairing must fail
+    const replay = pm.tryConsumePairing(
+      'feishu',
+      { direct: true, recipient: 'oc_dm2', operator: 'ou_other', text: `/bind ${sess.code}` },
+      now + 9000
+    );
+    assert.equal(replay.matched, false);
+    console.log('PASS 138. 1-click /bind 6-digit pairing secures DM-only auto-binding for Feishu/WeCom/Telegram');
+  }
+
+  // 139. M5: Zero-Install Mobile QR Remote Bridge (SVG QR, 401 guard, HttpOnly cookie handshake, live dispatch, token rotation revoke)
+  {
+    const dispatched = [];
+    let stoppedCount = 0;
+    const bridge = new MobileRemoteBridgeServer({
+      isBusy: () => false,
+      listSessions: () => [{ id: 'sess-mobile-1', title: '手机派发任务', updatedAt: Date.now(), messageCount: 2, lastReply: '已完成汇总' }],
+      getSessionMessages: (id) => (id === 'sess-mobile-1' ? [{ role: 'user', content: '你好' }] : null),
+      onDispatch: async (input) => {
+        dispatched.push(input);
+        return { ok: true, sessionId: 'sess-mobile-1' };
+      },
+      onStop: () => {
+        stoppedCount++;
+        return true;
+      }
+    });
+
+    const st = await bridge.start({ host: '127.0.0.1', port: 0 });
+    try {
+      assert.equal(st.running, true);
+      assert.ok(st.port && st.port > 0);
+      assert.ok(st.qrSvg && st.qrSvg.includes('<svg'));
+      assert.ok(st.pairUrl && st.pairUrl.includes('?token='));
+
+      const base = `http://127.0.0.1:${st.port}`;
+      // 1. Unauthenticated API call must return 401
+      const unauth = await fetch(`${base}/api/status`);
+      assert.equal(unauth.status, 401);
+
+      // 2. Scan QR handshake (`/?token=...`) returns 302 + HttpOnly cookie
+      const token = new URL(st.pairUrl).searchParams.get('token');
+      const pairResp = await fetch(`${base}/?token=${encodeURIComponent(token)}`, { redirect: 'manual' });
+      assert.equal(pairResp.status, 302);
+      const setCookie = pairResp.headers.get('set-cookie') || '';
+      assert.match(setCookie, /intovo_mobile_sid=/);
+      assert.match(setCookie, /HttpOnly/i);
+      const cookiePair = setCookie.split(';')[0];
+
+      // 3. Authenticated status & task dispatch succeed
+      const authStatus = await fetch(`${base}/api/status`, { headers: { Cookie: cookiePair } });
+      assert.equal(authStatus.status, 200);
+      const statusJson = await authStatus.json();
+      assert.equal(statusJson.ok, true);
+      assert.equal(statusJson.sessions.length, 1);
+
+      const dispResp = await fetch(`${base}/api/dispatch`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Cookie: cookiePair },
+        body: JSON.stringify({ prompt: '帮我整理今天下载的报价单' })
+      });
+      assert.equal(dispResp.status, 200);
+      assert.equal(dispatched.length, 1);
+      assert.equal(dispatched[0].prompt, '帮我整理今天下载的报价单');
+
+      await fetch(`${base}/api/stop`, { method: 'POST', headers: { Cookie: cookiePair } });
+      assert.equal(stoppedCount, 1);
+
+      // 4. Token rotation immediately revokes previous mobile session
+      const rotated = await bridge.rotateToken();
+      assert.notEqual(rotated.pairUrl, st.pairUrl);
+      const revoked = await fetch(`${base}/api/status`, { headers: { Cookie: cookiePair } });
+      assert.equal(revoked.status, 401);
+    } finally {
+      await bridge.stop();
+    }
+    console.log('PASS 139. Zero-install Mobile QR Remote Bridge handles SVG QR, cookie auth, task dispatch, and instant token revocation');
   }
 }
 

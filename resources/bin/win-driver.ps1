@@ -19,10 +19,25 @@ using System.Runtime.InteropServices;
 
 public class WinPilot {
     [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
+    [DllImport("user32.dll")] public static extern bool SetProcessDpiAwarenessContext(IntPtr dpiContext);
+    [DllImport("user32.dll")] public static extern uint GetDpiForSystem();
+    [DllImport("user32.dll")] public static extern uint GetDpiForWindow(IntPtr hwnd);
     [DllImport("user32.dll")] public static extern bool SetCursorPos(int X, int Y);
     [DllImport("user32.dll")] public static extern bool GetCursorPos(out POINT lpPoint);
     [DllImport("user32.dll")] public static extern void mouse_event(uint dwFlags, int dx, int dy, int dwData, UIntPtr dwExtraInfo);
     [DllImport("user32.dll")] public static extern void keybd_event(byte bVk, byte bScan, uint dwFlags, UIntPtr dwExtraInfo);
+
+    public static bool EnablePerMonitorDpiV2() {
+        try {
+            // DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 = (HANDLE)-4
+            if (SetProcessDpiAwarenessContext(new IntPtr(-4))) return true;
+        } catch {}
+        try {
+            // Fallback to DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE = (HANDLE)-3
+            if (SetProcessDpiAwarenessContext(new IntPtr(-3))) return true;
+        } catch {}
+        try { return SetProcessDPIAware(); } catch { return false; }
+    }
 
     [StructLayout(LayoutKind.Sequential)]
     public struct POINT { public int X; public int Y; }
@@ -372,7 +387,7 @@ public static class PilotMacro {
     }
 }
 
-[WinPilot]::SetProcessDPIAware() | Out-Null
+[WinPilot]::EnablePerMonitorDpiV2() | Out-Null
 
 function Get-PilotForegroundWindow {
     Initialize-PilotMacro
@@ -966,6 +981,27 @@ function Invoke-PilotCmd([string[]]$cArgs) {
             mouseX = $pt.X
             mouseY = $pt.Y
         } | ConvertTo-Json -Compress
+    }
+    "dpi-info" {
+        $sysDpi = 96
+        try { $sysDpi = [int][WinPilot]::GetDpiForSystem() } catch { $sysDpi = 96 }
+        $screens = @([System.Windows.Forms.Screen]::AllScreens | ForEach-Object {
+            @{
+                device = $_.DeviceName
+                primary = [bool]$_.Primary
+                x = $_.Bounds.X
+                y = $_.Bounds.Y
+                width = $_.Bounds.Width
+                height = $_.Bounds.Height
+            }
+        })
+        @{
+            ok = $true
+            perMonitorV2 = $true
+            systemDpi = $sysDpi
+            scaleFactor = [Math]::Round($sysDpi / 96.0, 2)
+            screens = $screens
+        } | ConvertTo-Json -Depth 4 -Compress
     }
     "transcribe-wav" {
         try {

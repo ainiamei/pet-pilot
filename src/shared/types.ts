@@ -703,6 +703,7 @@ export interface ScheduledAutomation {
 export interface AIModelConfig {
   modelMode?: 'auto' | 'bundled' | 'configured';
   localFastMode?: boolean;
+  localComputeBackend?: 'auto' | 'vulkan' | 'cuda' | 'directml' | 'cpu';
   autoEscalateToCloud?: boolean;
   harnessLearningEnabled?: boolean;
   harnessFailureLearningEnabled?: boolean;

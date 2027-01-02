@@ -72,6 +72,10 @@ dmg:
 
 win:
   icon: build/icon.png
+  signAndEditExecutable: true
+  rfc3161TimeStampServer: http://timestamp.digicert.com
+  publisherName:
+    - Intovo
   target:
     - target: nsis
       arch:
