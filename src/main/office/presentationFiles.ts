@@ -59,7 +59,8 @@ export function previousAttachment(messages: readonly ChatMessage[]) {
     )
       continue;
     if (
-      item.runStatus !== 'answered' ||
+      (item.runStatus !== 'answered' &&
+        !(item.runStatus === 'needs_verification' && item.chartEvidence?.table?.blocked)) ||
       item.artifacts?.length ||
       !item.chartEvidence?.attachment ||
       item.chartEvidence.messageId !== origin.id ||

@@ -120,7 +120,8 @@ export function latestDeck(messages: readonly ChatMessage[]) {
       if (!pdfFor(message, origin) || (!requestsSlidePdf(user.content) && !user.inputContext?.generated))
         return;
     } else if (
-      message.runStatus !== 'answered' ||
+      (message.runStatus !== 'answered' &&
+        !(message.runStatus === 'needs_verification' && evidence?.table?.blocked)) ||
       !evidence?.table ||
       evidence.attachment ||
       message.artifacts?.length ||

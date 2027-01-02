@@ -1635,7 +1635,7 @@ export class AgentOrchestrator {
           assistantMsg.content = answer.content;
           assistantMsg.chartEvidence = answer.evidence;
           assistantMsg.routeBadge = answer.evidence.table ? 'PowerPoint · 表格核对' : 'PowerPoint · 图表核对';
-          assistantMsg.runStatus = 'answered';
+          assistantMsg.runStatus = answer.evidence.table?.blocked ? 'needs_verification' : 'answered';
         } catch (error) {
           abortController.signal.throwIfAborted();
           assistantMsg.content = error instanceof Error ? error.message : '无法核对这份演示文稿。';

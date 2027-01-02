@@ -8,6 +8,7 @@ import { addCover, addFolio, addPageLayout, planLayouts } from './presentationLa
 import { chooseArtwork, type Artwork } from './presentationArtwork';
 import { presentationLines } from './presentationLines';
 import { addGrid, checkedGrid } from './presentationGrid';
+import { parseTablePart } from '../../shared/slideTables';
 import PptxGenJS from 'pptxgenjs';
 import type { ReportChart } from './documentExporter';
 
@@ -15,6 +16,7 @@ interface Section {
   title: string;
   points: string[];
   table?: string[][];
+  tablePart?: string;
   notes?: string;
   source?: string;
 }
@@ -51,7 +53,11 @@ function validateSections(input: unknown, markdown: string, title: string): Sect
       throw new Error('每页 PPT 需要标题和至少一条正文。');
     }
     const points = bullets.map((bullet: string) => bullet.trim());
-    return { title: title.trim(), points, notes, source, table: checkedGrid(table, points) };
+    const tablePart = entry && typeof entry === 'object' && 'tablePart' in entry ? entry.tablePart : undefined;
+    const grid = checkedGrid(table, points);
+    if (tablePart !== undefined && (!grid || typeof tablePart !== 'string' || !parseTablePart(tablePart)))
+      throw Error('分页表格的来源标记无效。');
+    return { title: title.trim(), points, notes, source, table: grid, tablePart };
   });
 }
 
@@ -89,7 +95,7 @@ export function composePresentation(
     const art = artwork[index + 1] ?? artwork[0];
     const composed = addPageLayout(deck, slide, fontFace, page, layouts[index], palette, art);
     if (page.table) {
-      addGrid(slide, page.table, fontFace, palette);
+      addGrid(slide, page.table, fontFace, palette, page.tablePart);
     } else if (page.chart) {
       addChartPage(deck, slide, page.chart, page.points.flat(), fontFace, palette);
     } else if (!composed) {
@@ -222,7 +228,7 @@ export async function writePresentation(options: {
       const page = pages[original - 2];
       return {
         text: [page.title, ...page.points.map(lines => lines.join('')), page.source ?? '', String(i + 1).padStart(2, '0')],
-        notes: page.notes, chart: page.chart, table: page.table
+        notes: page.notes, chart: page.chart, table: page.table, tablePart: page.tablePart
       };
     }), options.pageOrder);
     if (inspection.pages.length !== totalSlides ||

@@ -1,10 +1,40 @@
 import type { SlideTable, SlideCell } from './presentation';
 
+export function parseTablePart(value: unknown) {
+  if (typeof value !== 'string') return;
+  const match = /^([a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}) ([1-9]\d?)\/([1-9]\d?)$/u.exec(value);
+  if (!match) return;
+  const index = Number(match[2]);
+  const count = Number(match[3]);
+  if (count >= 2 && count <= 48 && index <= count) return { id: match[1], index, count };
+}
+
 export function slideCellAddress(row: number, column: number) {
   let letters = '';
   for (let n = column; n > 0; n = Math.floor((n - 1) / 26))
     letters = String.fromCharCode(65 + ((n - 1) % 26)) + letters;
   return letters + row;
+}
+
+/** Keep the individual cells for highlighting. Collapse only consecutive
+ * addresses from one column of one table in the visible citation. */
+export function compactSlideRanges(ranges: string[]) {
+  if (ranges.length < 3) return ranges;
+  const result: string[] = [];
+  let i = 0;
+  while (i < ranges.length) {
+    const first = ranges[i++];
+    const start = /^([A-Z]+)(\d+)$/u.exec(first);
+    let n = 1;
+    if (start) {
+      while (ranges[i] === start[1] + (Number(start[2]) + n)) {
+        i++;
+        n++;
+      }
+    }
+    result.push(n === 1 ? first : first + ':' + ranges[i - 1]);
+  }
+  return result;
 }
 
 export function slideCellOwner(table: SlideTable, cell: SlideCell) {

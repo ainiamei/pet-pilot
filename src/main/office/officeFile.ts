@@ -569,7 +569,7 @@ export async function readPresentation(file: string, snapshot: Buffer, inspectCh
 
 /** Check the exporter’s own numbered PPTX parts before publishing the file. */
 export async function verifyPresentationPages(
-  file: string, pages: { text: string[]; notes?: string; chart?: SlideSeries; table?: string[][] }[], pageOrder?: readonly number[]
+  file: string, pages: { text: string[]; notes?: string; chart?: SlideSeries; table?: string[][]; tablePart?: string }[], pageOrder?: readonly number[]
 ) {
   const { format, zip, members, doc } = await openPackage(file);
   const size = nodes(doc, 'sldSz')[0];
@@ -622,7 +622,7 @@ export async function verifyPresentationPages(
     });
     if (page.table) {
       const table = slideGrid(slide, Number(size?.getAttribute('cx')), Number(size?.getAttribute('cy')));
-      if (!table || JSON.stringify(table.values) !== JSON.stringify(page.table))
+      if (!table || table.part !== page.tablePart || JSON.stringify(table.values) !== JSON.stringify(page.table))
         throw Error('PowerPoint 第 ' + (index + 1) + ' 页的表头、列顺序或单元格与原文不符。');
       boxes.push(table.box);
     } else if (page.chart) {

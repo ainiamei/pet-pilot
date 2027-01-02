@@ -24,7 +24,7 @@ function content(page: SlideContent, position: number): PresentationPage {
   const source = footer && footer.y > 0.9 ? blocks.pop()?.text : undefined;
   const title = blocks.shift()?.text;
   if (title && page.table && !blocks.length && !page.chart)
-    return { title, points: [], source, table: page.table };
+    return { title, points: [], source, table: page.table, tablePart: page.tablePart };
   const points = blocks.map((block) => block.text.split('\n'));
   if (!title || !points.length || points.flat().length > 9 || (page.chart && points.length !== 4))
     throw Error(unsupported);

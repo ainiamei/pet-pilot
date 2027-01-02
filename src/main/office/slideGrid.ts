@@ -1,5 +1,6 @@
 import type { Document, Element } from '@xmldom/xmldom';
 import type { SlideBlock } from '../../shared/presentation';
+import { parseTablePart } from '../../shared/slideTables';
 
 const all = (node: Document | Element, tag: string) => Array.from(node.getElementsByTagNameNS('*', tag));
 const first = (node: Element | undefined, tag: string) =>
@@ -21,12 +22,15 @@ export function slideGrid(doc: Document, width: number, height: number) {
   )
     return;
   const identity = first(frame, 'cNvPr');
+  const name = identity?.getAttribute('name');
+  const part = name?.startsWith('Intovo Table v1 ') ? name.slice('Intovo Table v1 '.length) : undefined;
   const transform = first(frame, 'xfrm');
   const table = first(frame, 'tbl');
   if (
     !table ||
     !transform ||
-    identity?.getAttribute('name') !== 'Intovo Table v1' ||
+    !identity ||
+    (name !== 'Intovo Table v1' && !parseTablePart(part)) ||
     identity.hasAttribute('hidden') ||
     transform.hasAttribute('rot') ||
     first(frame, 'graphicData')?.getAttribute('uri') !==
@@ -116,5 +120,5 @@ export function slideGrid(doc: Document, width: number, height: number) {
     values.push(line);
     top += heights[i];
   }
-  return { blocks, values, box: { x, y, right: x + w, bottom: y + h } };
+  return { blocks, values, part, box: { x, y, right: x + w, bottom: y + h } };
 }

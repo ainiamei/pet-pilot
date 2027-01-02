@@ -369,13 +369,15 @@ module.exports = async function checkSlides(win, root, scratch, copied) {
         {
           title: '执行安排',
           bullets: [
-            '区域：北区；负责人：陈佳；截止日期：9 月 2 日',
-            '区域：南区；负责人：周琪；截止日期：9 月 5 日'
+            '区域：北区；负责人：陈佳；截止日期：9 月 2 日；预算：8 万元',
+            '区域：南区；负责人：周琪；截止日期：9 月 5 日；预算：12 万元',
+            '区域：西区；负责人：王芳；截止日期：9 月 8 日；预算：6 万元'
           ],
           table: [
-            ['区域', '负责人', '截止日期'],
-            ['北区', '陈佳', '9 月 2 日'],
-            ['南区', '周琪', '9 月 5 日']
+            ['区域', '负责人', '截止日期', '预算'],
+            ['北区', '陈佳', '9 月 2 日', '8 万元'],
+            ['南区', '周琪', '9 月 5 日', '12 万元'],
+            ['西区', '王芳', '9 月 8 日', '6 万元']
           ]
         }
       ]
@@ -434,6 +436,36 @@ module.exports = async function checkSlides(win, root, scratch, copied) {
     await js(switchView + '.click()');
     await until(marked + "?.innerText==='周琪'");
     await capture('table-reference');
+    session.messages.push(
+      { role: 'user', id: 'sum', content: '预算合计是多少？', createdAt: 13 },
+      {
+        role: 'assistant',
+        id: 'total',
+        content: '预算合计为 26 万元。',
+        runStatus: 'answered',
+        createdAt: 14,
+        chartEvidence: {
+          messageId: table.id,
+          digest: table.presentationFiles[0].version.digest,
+          pages: [2],
+          table: { matches: ['D2', 'D3', 'D4'].map((range) => ({ page: 2, table: 1, range })) }
+        }
+      }
+    );
+    session.updatedAt = 14;
+    send('session-updated', session);
+    const calculation = "el('[data-message-id=total] .slide-evidence')";
+    await until(calculation + "?.innerText.includes('D2:D4')");
+    await js(calculation + ".querySelector('[aria-label=查看表格原文] button').focus()");
+    await key('Enter');
+    const amounts = calculation + ".querySelectorAll('[data-matched] button')";
+    await until(amounts + '.length===3');
+    assert.deepEqual(await js('Array.from(' + amounts + ', b => b.innerText)'), [
+      '8 万元',
+      '12 万元',
+      '6 万元'
+    ]);
+    await capture('table-calculation');
     win.setSize(980, 740);
   });
   console.log(

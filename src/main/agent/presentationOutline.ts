@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import path from 'node:path';
 
 import type { PresentationWriter } from './presentationTurn';
@@ -492,6 +493,18 @@ export async function outlineDocuments(
   const preferred = preferredRows(response && !response.toolCalls.length ? response.content : '', candidates);
   const usedHeadings = new Map<string, number>();
   const kept = new Set<number>();
+  // Only records from the same input table share a header array. Identical
+  // header text in another section or attachment must start a new series.
+  const fragments = new Map<string[], { id: string; count: number; index: number }>();
+  if (tables) {
+    for (const group of tables) {
+      const header = group[0]?.record?.headers;
+      if (!header) continue;
+      const part = fragments.get(header) ?? { id: randomUUID(), count: 0, index: 0 };
+      part.count++;
+      fragments.set(header, part);
+    }
+  }
   const slides = pages.map((group, index) => {
     const wholeGrid = gridFor(group);
     const selected = wholeGrid ? group : selectPassages(group, shortlists[index], preferred, index + 2);
@@ -503,10 +516,16 @@ export async function outlineDocuments(
     const names = [...new Set(selected.map((r) => r.name))];
     const source = '来源：' + names.join('、');
     const table = wholeGrid ?? gridFor(selected);
+    const fragment = table && fragments.get(table[0]);
+    const tablePart =
+      fragment && fragment.count > 1
+        ? fragment.id + ' ' + ++fragment.index + '/' + fragment.count
+        : undefined;
     return {
       title: heading + (part > 1 ? '（' + part + '）' : ''),
       bullets: selected.map((row) => row.text),
       table,
+      tablePart,
       source: width(source) > 86 ? '来源：' + names.length + ' 份资料，详见备注' : source,
       notes: selected
         .map((r, i) => '[' + (i + 1) + '] ' + r.name + ' · ' + r.location + '\n' + r.original)

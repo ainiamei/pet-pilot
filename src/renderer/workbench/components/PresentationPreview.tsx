@@ -12,6 +12,7 @@ import type {
   SlideDeck
 } from '../../../shared/presentation';
 import {
+  compactSlideRanges,
   slideCellAddress,
   slideCellRange,
   slideCellOwner,
@@ -746,6 +747,13 @@ export function PresentationPreview(props: Props) {
   );
 }
 
+function citationLabel(matches: SlideTableMatch[]) {
+  const ranges = matches.map((m) => m.range);
+  const labels = matches.every((m) => m.table === matches[0].table) ? compactSlideRanges(ranges) : ranges;
+  if (labels.length > 3) return ' · 共 ' + matches.length + ' 格';
+  return labels.map((label) => ' · ' + label).join('');
+}
+
 export function ChartEvidencePreview({
   evidence,
   source,
@@ -793,10 +801,7 @@ export function ChartEvidencePreview({
             onClick={() => setPage(page === number ? undefined : number)}
           >
             第 {number} 页
-            {evidence.table?.matches
-              .filter((m) => m.page === number)
-              .map((m) => ' · ' + m.range)
-              .join('')}
+            {evidence.table && citationLabel(evidence.table.matches.filter((m) => m.page === number))}
           </button>
         ))}
       </div>

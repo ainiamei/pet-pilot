@@ -143,7 +143,7 @@ export function slideContent(
   if (grid) blocks.push(...grid.blocks);
   return {
     chart,
-    ...(grid && { table: grid.values }),
+    ...(grid && { table: grid.values, tablePart: grid.part }),
     background: fill(first(doc, 'bg')) ?? '#ffffff',
     blocks,
     paragraphs,

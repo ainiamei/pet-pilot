@@ -1352,6 +1352,202 @@ module.exports = ({
     }
   });
 
+  test('6. slide table analysis answers both revised and attached decks with fresh cell evidence', async ({
+    browser
+  }) => {
+    const rows = structuredClone(gridRows);
+    rows[0][0] = '试点区域';
+    rows[0][2] = '预算上限（万元）';
+    rows[1][2] = '8.5';
+    rows[2][2] = '12';
+    rows[3][2] = '16';
+    const file = await gridInput('docx', rows);
+    const workspace = folder();
+    const task = orchestrate(browser, [], { workspace });
+    const original = await fromFiles(task, [file], gridPrompt);
+    assert.equal(original.runStatus, 'completed', original.content);
+    const edit = (await task.run('auto', '第2页表格 C4 从「16」改为「6」。')).messages.at(-1);
+    assert.equal(edit.runStatus, 'completed', edit.content);
+    const revised = edit.artifacts[0];
+    const snapshot = fs.readFileSync(revised);
+    fs.unlinkSync(file);
+    for (const [prompt, expected, cells] of [
+      ['预算上限合计是多少？', /26\.5万元.*3 项[\s\S]*C2:C4/],
+      ['哪一个区域的预算上限最高？', /南区 12万元/],
+      ['南区的预算上限比北区高多少？', /比北区高.*3\.5万元/, ['C3', 'C2']],
+      ['北区和西区的预算上限一共多少？', /14\.5万元/, ['C2', 'C4']],
+      ['哪几个区域的预算上限超过 8 万元？', /2 项.*北区 8\.5万元、南区 12万元/],
+      ['预算上限最低的是哪个区域？', /西区 6万元/],
+      ['全部区域的预算上限平均是多少？', /约 8\.83万元/]
+    ]) {
+      for (const attached of [false, true]) {
+        const trial = orchestrate(
+          browser,
+          [],
+          attached ? { workspace: folder() } : { workspace, session: structuredClone(task.session) }
+        );
+        const reply = attached
+          ? await fromFiles(trial, [revised], prompt)
+          : (await trial.run('auto', prompt)).messages.at(-1);
+        assert.equal(reply.runStatus, 'answered', prompt + reply.content);
+        assert.match(reply.content, expected);
+        assert.equal(reply.usage?.totalTokens ?? 0, 0);
+        assert(!reply.artifacts?.length && !reply.toolCalls?.length && !trial.session.checkpoint);
+        assert.equal(reply.chartEvidence.digest, edit.presentationFiles[0].version.digest);
+        assert.deepEqual(
+          reply.chartEvidence.table.matches,
+          (cells ?? ['C2', 'C3', 'C4']).map((range) => ({ page: 2, table: 1, range }))
+        );
+        assert.doesNotMatch(JSON.stringify(reply.chartEvidence), /预算上限|南区|周宁|北区|复核|王芳/);
+      }
+    }
+    const next = async (prompt) => (await task.run('auto', prompt)).messages.at(-1);
+    assert.match((await next('南区的预算上限是多少？')).content, /12/);
+    assert.match((await next('那合计呢？')).content, /26\.5万元/);
+    assert.match((await next('那最低呢？')).content, /西区 6万元/);
+    assert.match((await next('负责人呢？')).content, /王芳/);
+    assert.match((await next('北区和西区的预算上限合计是多少？')).content, /14\.5万元/);
+    assert.match((await next('那平均呢？')).content, /7\.25万元/);
+    assert(fs.readFileSync(revised).equals(snapshot));
+  });
+  test('6. slide table analysis joins only complete fragments, preserves units across restyles and handles a scoped page', async ({
+    browser
+  }) => {
+    const rows = [
+      ['门店', '销量（件）'],
+      ...Array.from({ length: 13 }, (_, i) => ['店' + (i + 1), String(i + 1)])
+    ];
+    const task = orchestrate(browser, [], { workspace: folder() });
+    const initial = await fromFiles(
+      task,
+      [await gridInput('md', rows)],
+      '根据附件制作 3 页 PPT，保留全部内容。'
+    );
+    assert.equal(initial.runStatus, 'completed', initial.content);
+    const next = async (prompt) => (await task.run('auto', prompt)).messages.at(-1);
+    const themed = await next('整份换成暖色调，保留原稿。');
+    assert.equal(themed.runStatus, 'completed', themed.content);
+    const [file] = themed.artifacts;
+    const slides = (await readPresentation(file, fs.readFileSync(file))).slides;
+    assert.match(slides[1].tablePart, / 1\/2$/);
+    assert.equal(slides[2].tablePart, slides[1].tablePart.replace(' 1/2', ' 2/2'));
+    const total = await next('销量合计是多少？');
+    assert.match(total.content, /91件.*13 项/);
+    assert.deepEqual(total.chartEvidence.pages, [2, 3]);
+    assert.equal(total.chartEvidence.table.matches.length, 13);
+    const scoped = await next('第3页销量总和是多少？');
+    const partial = slides[2].table.slice(1).reduce((s, r) => s + Number(r[1]), 0);
+    assert(scoped.content.includes(partial + '件'), scoped.content);
+    assert.deepEqual(scoped.chartEvidence.pages, [3]);
+    assert.match((await next('店1和店13的销量相差多少？')).content, /比店13低.*12件/);
+    const attached = async (input) =>
+      fromFiles(orchestrate(browser, [], { workspace: folder() }), [input], '销量合计是多少？');
+    assert.match((await attached(file)).content, /91件/);
+    const zip = await JSZip.loadAsync(fs.readFileSync(file));
+    const part = 'ppt/slides/slide3.xml';
+    const xml = await zip.file(part).async('string');
+    for (const broken of [
+      xml.replace(slides[2].tablePart, slides[1].tablePart),
+      xml.replace('销量（件）', '销量（吨）'),
+      xml.replace('name="Intovo Table v1', 'hidden="1" name="Intovo Table v1')
+    ]) {
+      assert.notEqual(broken, xml);
+      zip.file(part, broken);
+      const path2 = path.join(folder(), '变更.pptx');
+      fs.writeFileSync(path2, await zip.generateAsync({ type: 'nodebuffer' }));
+      const failed = await attached(path2);
+      assert.equal(failed.runStatus, 'needs_verification', failed.content);
+      assert.match(failed.content, /分页表格/);
+      assert(
+        !failed.artifacts?.length &&
+          !failed.toolCalls?.length &&
+          !failed.chartEvidence?.table?.matches?.length
+      );
+    }
+  });
+  test('6. slide table analysis asks before joining independent tables even with identical headers', async ({
+    browser
+  }) => {
+    const file = await gridInput('md', [
+      ['门店', '订单数'],
+      ['北店', '12'],
+      ['南店', '21']
+    ]);
+    fs.appendFileSync(
+      file,
+      '\n\n## 复购情况\n| 门店 | 订单数 |\n| --- | --- |\n| 东店 | 43 |\n| 西店 | 28 |'
+    );
+    const task = orchestrate(browser, [], { workspace: folder() });
+    const result = await fromFiles(task, [file], '根据附件制作 3 页 PPT，保留全部内容。');
+    assert.equal(result.runStatus, 'completed', result.content);
+    const next = async (prompt) => (await task.run('auto', prompt)).messages.at(-1);
+    const both = await next('订单数总计是多少？');
+    assert.match(both.content, /第 2、3 页.*页码/);
+    assert.doesNotMatch(both.content, /104|33|71/);
+    const parsed = await next('第3页');
+    assert.match(parsed.content, /71/);
+    assert.deepEqual(parsed.chartEvidence.pages, [3]);
+    assert.match((await next('那最低呢？')).content, /西店 28/);
+  });
+  test('6. slide table analysis checks totals, decimal precision, thresholds, ties and unsafe quantities', async ({
+    browser
+  }) => {
+    const trial = async (rows) => {
+      const task = orchestrate(browser, [], { workspace: folder() });
+      const result = await fromFiles(
+        task,
+        [await gridInput('md', rows)],
+        '根据附件制作 2 页 PPT，保留全部内容。'
+      );
+      assert.equal(result.runStatus, 'completed', result.content);
+      return async (prompt) => (await task.run('auto', prompt)).messages.at(-1);
+    };
+    const next = await trial([
+      ['项目', '金额', '完成率', '编号'],
+      ['甲', '0.1 万元', '12%', '003'],
+      ['乙', '0.2 万元', '14.25%', '004'],
+      ['丙', '0.2 万元', '14.25%', '005']
+    ]);
+    assert.match((await next('金额合计是多少？')).content, /0\.5万元/);
+    assert.match((await next('哪个项目的完成率最高？')).content, /并列最高.*乙 14\.25%.*丙 14\.25%/);
+    assert.match((await next('甲的完成率比丙高多少？')).content, /比丙低.*2\.25 个百分点/);
+    assert.match((await next('哪些项目的金额超过 0.2 万元？')).content, /没有/);
+    assert.match((await next('哪些项目的金额不低于 0.2 万元？')).content, /2 项.*乙.*丙/);
+    for (const prompt of [
+      '完成率合计是多少？',
+      '完成率平均值是多少？',
+      '编号合计是多少？',
+      '哪些项目的金额超过 2 元？',
+      '甲和丁的金额一共多少？'
+    ]) {
+      const reply = await next(prompt);
+      assert.equal(reply.runStatus, 'needs_verification', prompt + reply.content);
+      assert(!reply.toolCalls?.length && !reply.artifacts?.length);
+    }
+    const known = await trial([
+      ['门店', '收入（元）'],
+      ['甲', '1,230.10'],
+      ['乙', '-0.20'],
+      ['合计', '1229.9']
+    ]);
+    const total = await known('收入的合计是多少？');
+    assert.match(total.content, /1229\.9元.*2 项[\s\S]*已与原表合计核对/);
+    assert.equal(total.chartEvidence.table.matches.length, 3);
+    assert.match((await known('收入最高的是哪个门店？')).content, /甲 1230\.1元/);
+    for (const last of [
+      ['小计', '3'],
+      ['合计', '2'],
+      ['丙', '2元'],
+      ['丙', ''],
+      ['甲', '2'],
+      ['丙', '待定']
+    ]) {
+      const ask = await trial([['项目', '金额'], ['甲', '1万元'], ['乙', '2万元'], last]);
+      const blocked = await ask('金额合计是多少？');
+      assert.equal(blocked.runStatus, 'needs_verification', JSON.stringify(last) + blocked.content);
+      assert(!blocked.toolCalls?.length && !blocked.artifacts?.length);
+    }
+  });
   test('6. slide table questions cite the latest revision after a PDF, follow row and column changes and export it after reload', async ({
     browser
   }) => {

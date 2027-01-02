@@ -14,7 +14,7 @@ export type FigureBrief = (FigureColumn | { records: string[] }) & {
   includeActions?: boolean;
 };
 
-const unitName =
+export const unitName =
   /^(?:%|万|亿|[千百十万亿]?(?:元|美元|欧元|港元|日元|人民币|人|人次|件|项|台|个|份|单|笔|次|套|台次|户|家|箱|张|辆|册|吨|公斤|千克|克|米|公里|平方米|小时|分钟|秒|升|度|千瓦时)|kg|km|GB|MB|ms|USD|CNY)$/u;
 
 const chartWord = /(?:柱状|柱形|折线|曲线|饼状|饼)图|图表/u;
@@ -315,19 +315,23 @@ function columnSheet(brief: FigureColumn): WorkbookSheet {
   return { name: '', rows: [[time ? '时间' : '分类', name], ...rows] };
 }
 
+export class CalculationIssue extends Error {}
+
+export function checkAdditiveMetric(metric: string, unit: string) {
+  if (
+    unit === '%' ||
+    /率|占比|比例|均值|平均|中位|库存|余额|单价|净值|累计|指数|温度|得分|评分|时长|耗时/u.test(metric)
+  )
+    throw new CalculationIssue('百分比或非加总指标不能直接相加，请先核对单位与统计口径。');
+}
+
 /** Keep arithmetic in decimal units, rejecting hidden source precision before aggregating. */
 export function figureAmounts(series: SlideSeries, add: boolean) {
   const { values, format } = series;
   const percent = format.endsWith('%');
   const unit = series.name.match(/[（(]([^（）()]+)[)）]$/u)?.[1] ?? '';
   const metric = series.name.replace(/[（(][^（）()]+[)）]$/u, '').trim();
-  if (
-    add &&
-    (percent ||
-      unit === '%' ||
-      /率|占比|比例|均值|平均|中位|库存|余额|单价|净值|累计|指数|温度|得分|评分|时长|耗时/u.test(metric))
-  )
-    throw Error('百分比或非加总指标不能直接相加，请先核对单位与统计口径。');
+  if (add) checkAdditiveMetric(metric, percent ? '%' : unit);
 
   const cells = values.map((v) => chartValue(v, format));
   const places = cells[0].split('.')[1]?.replace('%', '').length ?? 0;

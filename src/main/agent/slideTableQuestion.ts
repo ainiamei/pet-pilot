@@ -7,14 +7,26 @@ import type {
   SlideTableMatch
 } from '../../shared/presentation';
 import type { ChatMessage } from '../../shared/types';
-import { slideCellAddress, slideCellOwner, slideCellRange, slideCellText } from '../../shared/slideTables';
+import {
+  compactSlideRanges,
+  slideCellAddress,
+  slideCellOwner,
+  slideCellRange,
+  slideCellText
+} from '../../shared/slideTables';
 import { chartField, chartHint } from './chartCorrections';
 import { parseCount } from './presentationBrief';
+import { CalculationIssue } from './inlineFigures';
 
-const clean = (text: string) => text.normalize('NFKC').replace(/[\s「」“”"]/gu, '');
-const rowKey = (text: string) => chartHint('row:' + clean(text));
-const columnKey = (text: string) => chartHint('column:' + clean(text));
-const safe = (text: string) => text.replace(/[\\*_~\x60[\]<>|]/gu, '\\$&');
+import {
+  analyzeTable,
+  parseAnalysis,
+  clean,
+  columnKey,
+  rowKey,
+  safe,
+  type Analysis
+} from './slideTableAnalysis';
 
 interface Label {
   text: string;
@@ -65,7 +77,7 @@ function indexTables(deck: SlideDeck) {
   );
 }
 
-type Grid = ReturnType<typeof indexTables>[number];
+export type Grid = ReturnType<typeof indexTables>[number];
 
 function indexHints(grids: Grid[]) {
   return [...new Set(grids.flatMap((g) => [...g.columns, ...g.rows].flat(1).flatMap((l) => l.keys)))];
@@ -77,6 +89,7 @@ export function deckTableHints(deck: SlideDeck) {
 }
 
 interface Lookup {
+  analysis?: Analysis;
   page?: number;
   number?: number;
   body: string;
@@ -195,6 +208,19 @@ export function tableLookup(
     }
   }
   const question = where.body.replace(/^那(?:么)?/u, '');
+  const analysis = parseAnalysis(question, hints, focus);
+  if (analysis) {
+    const inherited =
+      analysis.metric && where.page === undefined && where.number === undefined
+        ? focus?.table?.scope
+        : undefined;
+    return {
+      page: where.page ?? inherited?.page,
+      number: where.number ?? inherited?.number,
+      body: question,
+      analysis: { ...analysis, rows: inherited?.rows }
+    };
+  }
   const body = question.replace(
     /(?:分别)?(?:是|为|有)?(?:多少|谁|什么(?:时候)?|哪天|几号|哪位|哪一天|哪几项|哪些|呢)$/u,
     ''
@@ -267,22 +293,17 @@ export function tableAnswer(
 ) {
   const tables = indexTables(deck);
   const fields = indexHints(tables);
-  const requests = q.address ? [[]] : targets(q.body, new Set(fields), focus);
   const active = tables.filter(
     (g) => (q.page === undefined || g.page === q.page) && (q.number === undefined || g.number === q.number)
   );
   if (!active.length) throw Error('当前范围没有可核对的原生表格，请核对页码、表格序号或合并区域。');
-  const groups = requests.map((choices) => active.flatMap((g) => collect(g, q, choices)));
-  evidence.table = { matches: [] };
+  evidence.table = { matches: [], scope: { page: q.page, number: q.number } };
   if (evidence.attachment) evidence.attachment.fields = fields;
-  if (!groups.length || groups.some((g) => !g.length))
-    return { content: '在当前表格中未找到对应的行和列。请核对表头、行名或指定单元格地址。', evidence };
-  const results = groups.find((g) => g.length > 1);
-  if (results) {
-    const pages = [...new Set(results.map((h) => h.at.page))];
-    const numbers = [...new Set(results.map((h) => h.at.table))];
+  const clarify = (items: Pick<SlideTableMatch, 'page' | 'table'>[]) => {
+    const pages = [...new Set(items.map((h) => h.page))];
+    const numbers = [...new Set(items.map((h) => h.table))];
     if (pages.length > 1 || numbers.length > 1) {
-      evidence.table.pending = { requestId: user.id, binding: chartHint(user.content) };
+      evidence.table = { matches: [], pending: { requestId: user.id, binding: chartHint(user.content) } };
       const hint = pages.length > 1 ? '第 ' + pages.join('、') + ' 页' : '第 ' + numbers.join('、') + ' 张表';
       return {
         content: hint + '都有匹配项，请回复' + (pages.length > 1 ? '页码' : '表格序号') + '。',
@@ -290,29 +311,55 @@ export function tableAnswer(
       };
     }
     return { content: '同一张表中有多个匹配项，请提供完整行列名称或单元格地址。', evidence };
+  };
+  if (q.analysis) {
+    let answer;
+    try {
+      answer = analyzeTable(active, q.analysis, q.page !== undefined);
+    } catch (error) {
+      if (!(error instanceof CalculationIssue)) throw error;
+      evidence.table.blocked = true;
+      return { content: error.message, evidence };
+    }
+    if (answer?.candidates) return clarify(answer.candidates);
+    if (!answer?.result) return { content: '未找到对应的数值列，请核对表头或指定页码。', evidence };
+    const { body, matches, metric, category } = answer.result;
+    evidence.table.scope = { page: q.page, number: q.number, rows: answer.result.rows };
+    evidence.metric = metric;
+    evidence.category = category;
+    return cite(file, evidence, matches, body);
   }
+  const requests = q.address ? [[]] : targets(q.body, new Set(fields), focus);
+  const groups = requests.map((choices) => active.flatMap((g) => collect(g, q, choices)));
+  if (!groups.length || groups.some((g) => !g.length))
+    return { content: '在当前表格中未找到对应的行和列。请核对表头、行名或指定单元格地址。', evidence };
+  const results = groups.find((g) => g.length > 1);
+  if (results) return clarify(results.map((h) => h.at));
   const hits = groups.map((g) => g[0]);
-  evidence.pages = [...new Set(hits.map((h) => h.at.page))];
-  evidence.table.matches = hits.map((h) => h.at);
   const shared = (keys: (string | undefined)[]) => (new Set(keys).size === 1 ? keys[0] : undefined);
   evidence.metric = shared(hits.map((h) => h.column?.keys[0]));
   evidence.category = shared(hits.map((h) => h.row?.keys[0]));
+  return cite(
+    file,
+    evidence,
+    hits.map((h) => h.at),
+    hits.map((h) => h.text).join('\n\n')
+  );
+}
+
+function cite(file: string, evidence: ChartEvidence, matches: SlideTableMatch[], body: string) {
+  evidence.pages = [...new Set(matches.map((m) => m.page))];
+  evidence.table = { ...evidence.table, matches };
   const places = new Map<string, string[]>();
-  for (const { at } of hits) {
+  for (const at of matches) {
     const origin = '第 ' + at.page + ' 页第 ' + at.table + ' 张表 ';
     const ranges = places.get(origin) ?? [];
     ranges.push(at.range);
     places.set(origin, ranges);
   }
-  const refs = [...places].map(([name, ranges]) => name + ranges.join('、'));
+  const refs = [...places].map(([name, ranges]) => name + compactSlideRanges(ranges).join('、'));
   return {
-    content:
-      hits.map((h) => h.text).join('\n\n') +
-      '\n\n依据《' +
-      safe(path.basename(file)) +
-      '》' +
-      refs.join('，') +
-      '。',
+    content: body + '\n\n依据《' + safe(path.basename(file)) + '》' + refs.join('，') + '。',
     evidence
   };
 }

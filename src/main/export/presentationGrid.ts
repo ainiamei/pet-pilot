@@ -69,7 +69,13 @@ export function checkedGrid(input: unknown, bullets: string[]) {
   if (gridLayout(rows)) return rows;
 }
 
-export function addGrid(slide: PptxGenJS.Slide, rows: string[][], fontFace: string, palette: Palette) {
+export function addGrid(
+  slide: PptxGenJS.Slide,
+  rows: string[][],
+  fontFace: string,
+  palette: Palette,
+  part?: string
+) {
   const plan = gridLayout(rows);
   if (!plan) throw Error('表格内容超出版面，请拆分后重试。');
   const { ink, paper, accent, tint, body } = palette;
@@ -87,7 +93,7 @@ export function addGrid(slide: PptxGenJS.Slide, rows: string[][], fontFace: stri
       }))
     ),
     {
-      objectName: 'Intovo Table v1',
+      objectName: 'Intovo Table v1' + (part ? ' ' + part : ''),
       autoPage: false,
       x: 0.83,
       y: 2.06 + (4.32 - h) / 2,

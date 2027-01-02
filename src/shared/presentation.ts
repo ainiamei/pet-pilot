@@ -42,6 +42,9 @@ export interface ChartEvidence {
   /** Only coordinates and routing fingerprints persist. Re-read values from the pinned deck. */
   table?: {
     matches: SlideTableMatch[];
+    /** The file was verified, but its data did not support this calculation. */
+    blocked?: boolean;
+    scope?: { page?: number; number?: number; rows?: string[] };
     pending?: { requestId: string; binding: string };
   };
 }
@@ -198,6 +201,7 @@ export interface SlideContent {
   background: string;
   blocks: SlideBlock[];
   table?: string[][];
+  tablePart?: string;
   paragraphs: string[];
   notes: string;
   textOnly: boolean;
@@ -243,6 +247,7 @@ export function matchesSlideOrder(deck: SlideDeck, copy: SlideDeck, order: reado
       paragraphs[paragraphs.length - 1] = String(i + 1).padStart(2, '0');
     return (
       slide.notes === original.notes &&
+      slide.tablePart === original.tablePart &&
       slide.background === original.background &&
       JSON.stringify(slide.numbering) === JSON.stringify(original.numbering) &&
       JSON.stringify(slide.chart) === JSON.stringify(original.chart) &&
