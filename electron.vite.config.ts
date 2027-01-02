@@ -4,7 +4,7 @@ import react from '@vitejs/plugin-react';
 
 export default defineConfig({
   main: {
-    plugins: [externalizeDepsPlugin({ exclude: ['marked'] })],
+    plugins: [externalizeDepsPlugin({ exclude: ['marked', 'unpdf'] })],
     build: {
       rollupOptions: {
         input: {

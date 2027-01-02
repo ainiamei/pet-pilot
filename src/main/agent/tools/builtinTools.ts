@@ -172,6 +172,7 @@ export interface ToolExecutionContext {
 
 export interface ToolExecutionOutput {
   text: string;
+  documentProof?: { bytes: number; sha256: string };
   outcome?: 'ok' | 'blocked';
   quickActions?: ChatQuickAction[];
   imDispatchId?: string;
@@ -815,7 +816,7 @@ export const BUILTIN_TOOL_SPECS: LLMToolSpec[] = [
     type: 'function',
     function: {
       name: 'write_file',
-      description: '创建或覆盖 UTF-8 文本文件，写入后按实际文本验收并保留快照。生成可编辑的 Word、Excel 或 PowerPoint 文件请调用 export_office_document。',
+      description: '创建或覆盖 UTF-8 文本文件，写入后按实际文本验收并保留快照。生成 PDF、Word、Excel 或 PowerPoint 文件请调用 export_office_document。',
       parameters: {
         type: 'object',
         properties: {
@@ -1388,7 +1389,7 @@ export const BUILTIN_TOOL_SPECS: LLMToolSpec[] = [
         type: 'object',
         properties: {
           title: { type: 'string', description: '文档标题' },
-          markdown: { type: 'string', description: '完整的 Markdown 文档或表格正文内容' },
+          markdown: { type: 'string', description: 'Word、PDF、Excel 和 CSV 必填。完整的 Markdown 文档或表格正文内容，不能只交标题。' },
           format: { type: 'string', enum: ['docx', 'pdf', 'csv', 'xlsx', 'pptx'], description: '导出格式' },
           subtitle: { type: 'string', description: 'PPT 封面副标题，可选' },
           coverNotes: { type: 'string', description: 'PPT 封面的演讲者备注或开场白，不显示在幻灯片上' },
@@ -1903,8 +1904,8 @@ export async function executeBuiltinTool(
 
     case 'write_file': {
       const filePath = resolvePath(args.path);
-      if (officeFormat(filePath)) {
-        return { outcome: 'blocked', text: '请用 export_office_document 生成可编辑的 Word、Excel 或 PowerPoint，或用 office_file 修改现有 Office 文件。' };
+      if (officeFormat(filePath) || /\.pdf$/iu.test(filePath)) {
+        return { outcome: 'blocked', text: '请用 export_office_document 生成 Word、PDF、Excel 或 PowerPoint，正文填入 markdown，或用 office_file 修改现有 Office 文件。' };
       }
       const content = String(args.content ?? '');
       ctx.verifyNewFile?.(filePath);
@@ -1946,7 +1947,7 @@ export async function executeBuiltinTool(
 
     case 'edit_file': {
       const filePath = resolvePath(args.path);
-      if (officeFormat(filePath)) return { outcome: 'blocked', text: '请使用 office_file 局部编辑 Office 文件并保存可编辑副本。' };
+      if (officeFormat(filePath) || /\.pdf$/iu.test(filePath)) return { outcome: 'blocked', text: '请使用 office_file 局部编辑 Office 文件并保存可编辑副本。PDF 请从原稿重新导出。' };
       if (!fs.existsSync(filePath)) return { outcome: 'blocked', text: `文件不存在：${filePath}` };
       const target = String(args.target || '');
       const replacement = String(args.replacement ?? '');
@@ -2234,6 +2235,9 @@ export async function executeBuiltinTool(
       const fmt = args.format;
       if (!isDocumentFormat(fmt)) return { outcome: 'blocked', text: '不支持的文档格式。' };
       const finalPath = resolveOfficeOutputPath(args.outputPath, fmt, ctx.currentCwd);
+      if ((fmt === 'docx' || fmt === 'pdf') && (typeof args.markdown !== 'string' || !args.markdown.trim())) {
+        return { outcome: 'blocked', text: '缺少文档正文。请用 markdown 参数提供完整内容，再导出 Word 或 PDF。' };
+      }
       if (fmt === 'pptx' && (!Array.isArray(args.slides) || !args.slides.length) &&
           (typeof args.markdown !== 'string' || !args.markdown.trim())) {
         return { outcome: 'blocked', text: '缺少 PPT 正文。请先写出每一页的标题和具体要点，再用 slides 或 markdown 完整提交，不能仅提供标题和路径。' };
@@ -2262,10 +2266,10 @@ export async function executeBuiltinTool(
         subtitle: typeof args.subtitle === 'string' ? args.subtitle : undefined,
         coverNotes: typeof args.coverNotes === 'string' ? args.coverNotes : undefined,
         slides: args.slides,
-        exclusive: fmt === 'pptx',
+        exclusive: fmt === 'pptx' || fmt === 'pdf' || fmt === 'docx',
         verifySources: () => {
           ctx.slideDocuments?.verify();
-          if (fmt === 'pptx') ctx.verifyNewFile?.(finalPath);
+          ctx.verifyNewFile?.(finalPath);
         },
         expectedSlideCount: ctx.expectedSlideCount,
         presentationDesign: ctx.presentationDesign,
@@ -2280,6 +2284,7 @@ export async function executeBuiltinTool(
       ctx.onUndoTransaction?.(transaction);
       const total = res.slideCount ? '（含封面共 ' + res.slideCount + ' 页）' : '';
       return {
+        documentProof: res.proof,
         text: '📄 已成功导出正式 ' + fmt.toUpperCase() + ' 办公文档' + total + '：' + res.filePath,
         data: { filePath: res.filePath, format: fmt, ...(res.slideCount ? { slideCount: res.slideCount } : {}) }
       };

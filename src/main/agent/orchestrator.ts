@@ -13,6 +13,7 @@ import { companionPrompt, latestDeck, PresentationPdf, requestsSlidePdf } from '
 import { designForBrief } from '../export/presentationDesign';
 import { notesForTurn } from './presentationNotes';
 import { exactPresentationPages, presentationBrief, PresentationTurn, presentationRequest, verifiedPresentationSummary } from './presentationTurn';
+import { documentTurn } from './documentTurn';
 import { runWorkbookTurn } from './workbookTurn';
 import type { PageRequest } from './tabLookupIntent';
 import { readTabPage, TabPageConversation, type TabReadOptions } from './tabPageLookup';
@@ -2213,6 +2214,11 @@ export class AgentOrchestrator {
         ? new PresentationRevision(session, slides)
         : deckRequest ? new PresentationTurn(deckRequest, brief?.topics, brief?.omitNotes) : undefined;
       if (pair && !deck) throw Error('无法核对这份演示文稿和 PDF 的交付目标。');
+      let document = !deck && !slides && !pdf && !notes && !resume && !planModeActive && !recheck && !reviewComments.editing &&
+        !restricted && !handoffOrigin && !quoted && !session.goal && !original.attachments?.length &&
+        !params.skillId && !params.sourceContext && !initialChecks.length && !slashWorkflowExpansion?.matched &&
+        allowedTools.has('export_office_document') && ['auto', 'computer_use'].includes(mode)
+        ? documentTurn(original.content, requirements, session.currentCwd || session.workspaceDir) : undefined;
       const toolHint = recheck ? '' : intentGuidance(intent, availableTools);
 
       const platformName =
@@ -2375,7 +2381,7 @@ export class AgentOrchestrator {
       let pending = turnHistory(session);
       // Deck generation and edits use their own bounded input. A summary would
       // delay local edits and send unrelated history before the selected slide.
-      if (!deck && !pdf && !discovery && !quoteOwners.size && (pending.length > 16 || pending.reduce((length, message) => length + message.content.length, 0) > 30000)) {
+      if (!deck && !document && !pdf && !discovery && !quoteOwners.size && (pending.length > 16 || pending.reduce((length, message) => length + message.content.length, 0) > 30000)) {
         try {
           while (true) {
             const usage = await this.summarizeHistory(session, settings.ai, RECENT_MESSAGES + 2, abortController.signal);
@@ -2756,6 +2762,7 @@ ${session.rollingSummary}` });
         const currentPrompt = steering.prompt(original.content);
         if (steering.applied.length || steering.readOnly) {
           deck = undefined;
+          document = undefined;
           pdf = undefined;
           pair = false;
           delete checkpoint.pendingSlidePdf;
@@ -2842,12 +2849,12 @@ ${session.rollingSummary}` });
           if (isBundledText && this.adaptiveToolWindow && tool.function.name === 'request_human_takeover') return false;
           return true;
         });
-        const lookupMissing = !deck && !resume && !restricted && !hasRequirements && ['auto', 'safe_code'].includes(mode) && !actionAttempted
+        const lookupMissing = !deck && !document && !resume && !restricted && !hasRequirements && ['auto', 'safe_code'].includes(mode) && !actionAttempted
           ? missingIntentSources(intent, requestTools, assistantMsg.toolCalls ?? []) : [];
         const draftStart = assistantMsg.content.length;
         // A file turn can end with a convincing but false completion claim.
         // Stream actions as usual, but publish the verdict only after readback.
-        const verifyBeforeReply = !!deck || !!pdf || !!recheck || !!sourceReview || reviewComments.editing || requirements.outputs.length > 0 || requirements.minimumOutputs > 0 ||
+        const verifyBeforeReply = !!deck || !!document || !!pdf || !!recheck || !!sourceReview || reviewComments.editing || requirements.outputs.length > 0 || requirements.minimumOutputs > 0 ||
           Boolean(handoffOrigin && (requirements.effects.length || actionAttempted || mode === 'computer_use' ||
             checkpoint.handedOffAction || tabReview.fields.rows.length || assistantMsg.toolCalls?.some((call) => call.name === 'browser_control' &&
               ['click_ref', 'fill_ref', 'fill_fields'].includes(String(call.args.action)))));
@@ -2961,7 +2968,7 @@ ${session.rollingSummary}` });
         }
         const budgetCheck = evaluateSessionBudget(session.tokenStats, activeAiConfig.sessionBudgetUsd);
         const repairable = !discovery || project.canRepair(session);
-        const midCompact = deck || budgetCheck.exceeded || !repairable || missingModel ? undefined : await autoCompactIfNeeded({
+        const midCompact = deck || document || budgetCheck.exceeded || !repairable || missingModel ? undefined : await autoCompactIfNeeded({
           messages: apiMessages,
           workspaceDir: session.workspaceDir,
           sessionId: session.id,
@@ -3047,14 +3054,13 @@ ${session.rollingSummary}` });
               if (pdf.output) observation.observeNewOutputs(session.workspaceDir, [{ type: 'file_output', path: pdf.output, baseline: null }], 'office_file', true);
               streamRes = { content: '', toolCalls: [call], usage: { promptTokens: 0, completionTokens: 0, totalTokens: 0 }, bundled: undefined };
             } else streamRes = reviewWithoutModel('');
-          } else if (deck?.delivered) {
+          } else if (deck?.delivered || document?.complete) {
             streamRes = reviewWithoutModel('');
           } else if (budgetCheck.exceeded) {
             streamRes = reviewWithoutModel(budgetCheck.summary);
-          } else if (deck) {
-            assistantMsg.routeBadge = deck instanceof PresentationRevision || chartChange ? 'PowerPoint 修改' : 'PowerPoint 制作';
-            streamRes = await deck.next(assistantMsg.toolCalls ?? [], session.currentCwd || session.workspaceDir,
-              allowedTools.has('web_search_and_read'), (system, content, localGrammar, onText) => steering.infer(async (signal) => {
+          } else if (deck || document) {
+            assistantMsg.routeBadge = document ? document.label + ' 撰写' : deck instanceof PresentationRevision || chartChange ? 'PowerPoint 修改' : 'PowerPoint 制作';
+            const ask: import('./presentationTurn').PresentationWriter = (system, content, localGrammar, onText) => steering.infer(async (signal) => {
                 let reading = true;
                 try {
                   return await this.modelRouter.streamChatWithTools(activeAiConfig, [
@@ -3066,13 +3072,23 @@ ${session.rollingSummary}` });
                 } finally {
                   reading = false;
                 }
-              }), (statusText) => this.onPresenceChange({ phase: 'planning', statusText, sessionId: session!.id }),
-              (usage) => {
+              });
+            const progress = (statusText: string) => this.onPresenceChange({ phase: 'planning', statusText, sessionId: session!.id });
+            const record = (usage: LLMStreamResult['usage']) => {
                 session!.tokenStats = accumulateUsage(session!.tokenStats, usage);
                 assistantMsg.usage = accumulateUsage(assistantMsg.usage, usage);
                 const budget = evaluateSessionBudget(session!.tokenStats, activeAiConfig.sessionBudgetUsd);
                 if (budget.exceeded) throw new Error(budget.summary);
-              });
+              };
+            const draftCwd = session.currentCwd || session.workspaceDir;
+            streamRes = document ? await document.next(draftCwd, ask, progress, record)
+              : await deck?.next(assistantMsg.toolCalls ?? [], draftCwd, allowedTools.has('web_search_and_read'), ask, progress, record);
+            if (document && streamRes) {
+              const destination = path.resolve(draftCwd, document.submitted.at(-1)!);
+              observation.observeNewOutputs(session.workspaceDir, [
+                requirements.outputs.find(item => item.path === destination) ?? { type: 'file_output', path: destination, baseline: null }
+              ], 'export_office_document');
+            }
             if (deck instanceof PresentationRevision && deck.delivered) {
               observation.observeNewOutputs(session.workspaceDir, [{ type: 'file_output', path: deck.delivered, baseline: null }], 'office_file');
             } else if (deck instanceof PresentationTurn && deck.delivered && !lesson?.fileFeedback) {
@@ -3471,6 +3487,19 @@ ${session.rollingSummary}` });
           if (reviewed.length) {
             (assistantMsg.requirements ??= []).push(...reviewed);
             results.push(...reviewed.map((row) => row.passed));
+          }
+          if (document) {
+            const verified = document.submitted.filter(file => {
+              const destination = path.resolve(session!.currentCwd || session!.workspaceDir, file);
+              return assistantMsg.artifacts?.includes(destination) && outputActions.get(destination)?.status === 'done' &&
+                checks.some((check, index) => check.type === 'file_output' && check.path === destination && results[index]);
+            });
+            const delivered = document.complete && verified.length === document.submitted.length;
+            if (!delivered) results.push(false);
+            (assistantMsg.requirements ??= []).push({ label: '生成并回读核对' + document.label + '正文', passed: delivered });
+            const reason = assistantMsg.toolCalls?.find(call => call.name === 'export_office_document' && call.status === 'error');
+            assistantMsg.content = delivered ? document.summary :
+              (verified.length ? '已核对 ' + verified.join('、') + '。' : '') + (reason?.result || '文档尚未全部通过核对。');
           }
           if (deck?.delivered) {
             const destination = path.resolve(session.currentCwd || session.workspaceDir, deck.delivered);
@@ -4810,6 +4839,11 @@ ${session.rollingSummary}` });
                 out.data && typeof out.data === 'object' && 'artifacts' in out.data && Array.isArray((out.data as any).artifacts)
                   ? ((out.data as any).artifacts as unknown[]).filter((p): p is string => typeof p === 'string')
                   : [];
+              if (tc.name === 'export_office_document' && outputFile && file === outputFile && out.outcome !== 'blocked' && out.documentProof) {
+                const output = checkpoint.fileOutputs!.find((check) => check.path === outputFile);
+                if (output) output.content = out.documentProof;
+                if (actionOutput) actionOutput.content = out.documentProof;
+              }
               if (tc.name === 'table_aggregate' && outputFile && file === outputFile && out.outcome !== 'blocked' &&
                   out.data && typeof out.data === 'object' && 'value' in out.data && typeof out.data.value === 'string') {
                 const output = checkpoint.fileOutputs!.find((check) => check.path === outputFile);

@@ -19,6 +19,10 @@ require('./build-stop-worker.cjs')(scratch);
 buildSync({
   stdin: {
     contents: "export { outlineDocuments } from './src/main/agent/presentationOutline'; " +
+      "export { documentTurn } from './src/main/agent/documentTurn'; " +
+      "export { readPdfBody } from './src/main/office/pdfDelivery'; " +
+      "export { readOfficeBody } from './src/main/office/officeFile'; " +
+      "export { verifyDraft } from './src/main/export/documentBody'; " +
       "export { ActionObservations } from './src/main/agent/actionObservations'; " +
       "export { exactPresentationPages, presentationBrief, presentationRequest } from './src/main/agent/presentationTurn'; " +
       "export { chartFollowUp } from './src/main/agent/chartFollowUp'; " +
@@ -3645,6 +3649,7 @@ require('./checkpoint-ownership.cjs')({ test, scratch, orchestrate, DurableTasks
 require('./command-run.cjs')({ test, scratch, orchestrate, LiveCommands });
 require('./plan-run.cjs')({ test, scratch, orchestrate });
 require('./learned-file-output.cjs')({ test, scratch, orchestrate, HarnessMemory });
+require('./document-turn.cjs')({ test, scratch, orchestrate, ...require(bundle) });
 
 server.listen(0, '127.0.0.1', async () => {
   let browser;

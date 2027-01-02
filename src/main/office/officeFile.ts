@@ -135,7 +135,18 @@ async function openPackage(file: string, snapshot?: Buffer, budget?: PreviewBudg
 export async function validateOfficeFile(file: string): Promise<void> {
   const { format, zip, doc, members } = await openPackage(file);
   if (format === 'docx') {
-    if (!child(doc.documentElement!, 'body')) throw new Error('Word 文档缺少正文。');
+    const body = child(doc.documentElement!, 'body');
+    if (!body) throw new Error('Word 文档缺少正文。');
+    const lines = paragraphs(doc, format).map(paragraph => ({
+      text: paragraphText(paragraph).map(node => node.textContent ?? '').join('').trim(),
+      heading: nodes(paragraph, 'outlineLvl').length > 0 || nodes(paragraph, 'pStyle').some(style =>
+        /^(?:Title|Heading\d*)$/iu.test(style.getAttribute('w:val') ?? ''))
+    })).filter(line => line.text);
+    const hasMedia = nodes(body, 'drawing').length || nodes(body, 'pict').length;
+    const oldHeader = lines.length === 2 && /^由\s*(?:Intovo|PetPilot)\s*生成\s*·/iu.test(lines[1].text);
+    if (!hasMedia && (oldHeader || !lines.some(line => !line.heading))) {
+      throw new Error('Word 文档没有可核实的正文。');
+    }
     return;
   }
   if (!members.length) throw new Error('Office 文件没有可读取的工作表或幻灯片。');
@@ -677,8 +688,8 @@ export async function readWordOutline(file: string, snapshot: Buffer, limit: num
 }
 
 /** Read body paragraphs or stored cell values without the preview's pagination limit. */
-export async function readOfficeBody(file: string, limit: number): Promise<string> {
-  const { format, doc, zip, members } = await openPackage(file);
+export async function readOfficeBody(file: string, limit: number, snapshot?: Buffer): Promise<string> {
+  const { format, doc, zip, members } = await openPackage(file, snapshot);
   const lines: string[] = [];
   let length = 0;
   const append = (line: string) => {

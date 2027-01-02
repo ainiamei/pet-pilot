@@ -1,6 +1,7 @@
 import { lstat, open, stat } from 'node:fs/promises';
 import { constants, lstatSync, type BigIntStats } from 'node:fs';
 import { coarseFileDigest } from '../store/fileVersionGuard';
+import { readPdfBody } from '../office/pdfDelivery';
 import { createHash } from 'node:crypto';
 import * as path from 'node:path';
 import type { SemanticBrowserEngine } from '../drivers/browserEngine';
@@ -209,6 +210,7 @@ export async function verifyTaskChecks(
       if (check.type === 'browser_download') {
         const item = browser.getCompletedDownload(check.downloadId);
         if (!item?.filePath) return false;
+        if (/\.pdf$/iu.test(item.filePath)) return readPdfBody(item.filePath).then(() => true).catch(() => false);
         if (!officeFormat(item.filePath)) return true;
         return validateOfficeFile(item.filePath).then(() => true).catch(() => false);
       }
@@ -239,7 +241,9 @@ export async function verifyTaskChecks(
             return false;
         }
         const format = officeFormat(check.path);
-        if (format === 'pptx') {
+        if (/\.pdf$/iu.test(check.path)) {
+          await readPdfBody(check.path);
+        } else if (format === 'pptx') {
           const layout = await inspectOfficeDelivery(check.path);
           if (layout.pages.some((page) => page.outsideCanvas !== 0)) return false;
         } else if (format) {

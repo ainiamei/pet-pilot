@@ -3,6 +3,7 @@ import { lstat, open } from 'node:fs/promises';
 import path from 'node:path';
 import type { OutputContentRule, RequirementResult, TaskRequirements } from '../../shared/types';
 import { officeFormat, readOfficeBody } from '../office/officeFile';
+import { readPdfBody } from '../office/pdfDelivery';
 import { fileVersion } from './taskChecks';
 import { assertTaskPath } from './taskPath';
 
@@ -44,7 +45,9 @@ async function bodyText(workspace: string, file: string) {
   const version = fileVersion(entry);
   if (!version) throw new Error('无法核验非普通文件。');
   let body: string;
-  if (officeFormat(file)) {
+  if (/\.pdf$/iu.test(file)) {
+    body = await readPdfBody(file, maxTextBytes);
+  } else if (officeFormat(file)) {
     body = await readOfficeBody(file, maxTextBytes);
   } else {
     if (entry.size > BigInt(maxTextBytes)) throw new Error('文件过大。');
